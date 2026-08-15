@@ -1,0 +1,27 @@
+# Local/editor noise
+.DS_Store
+*.swp
+*.swo
+*~
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# JavaScript/build output
+node_modules/
+dist/
+build/
+coverage/
+
+# Local configuration / secrets
+.env
+.env.*
+!.env.example
+
+# Ad-hoc backups and generated copies
+*.bak
+*.bak.*
+*.tmp
