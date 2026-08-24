@@ -29,7 +29,7 @@ import {
   useQuery,
   useValue
 } from '@hermes/plugin-sdk'
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { jsx, jsxs } from 'react/jsx-runtime'
 
 const ID = 'sport-tracker'
@@ -54,12 +54,14 @@ const {
   CheckCircle2,
   ChevronRight,
   Clock,
+  Copy,
   ExternalLink,
   Eye,
   FileText,
   GitBranch,
   GitFork,
   LayoutDashboard,
+  Loader2,
   MoreHorizontal,
   Plus,
   RefreshCw,
@@ -338,7 +340,19 @@ function createDefaultPreferencesV2() {
     const shared = { defaultTeamId, activeTeamId: defaultTeamId, followedTeamIds: [], openTeamIds: [], section: 'overview', showPreseason: false, tradeRange: '30d' }
     return [leagueId, leagueId === 'nhl' ? { ...shared, comparison: false, includeAffiliate: false, newsSources: { ...DEFAULT_NEWS_SOURCE_STATE }, customNewsSources: [] } : shared]
   }))
-  return { schemaVersion: PREFERENCES_SCHEMA_VERSION, activeLeagueId: 'nhl', dense: false, leagues }
+  return { schemaVersion: PREFERENCES_SCHEMA_VERSION, activeLeagueId: 'nhl', dense: false, notifyLive: Object.fromEntries(PREFERENCE_LEAGUE_IDS.map(id => [id, false])), leagues }
+}
+
+function getNotifyLive(leagueId) {
+  const value = $preferences.get().notifyLive?.[leagueId]
+  return Boolean(value)
+}
+
+function setNotifyLive(leagueId, enabled) {
+  const current = $preferences.get()
+  const notifyLive = { ...(current.notifyLive || {}), [leagueId]: Boolean(enabled) }
+  $preferences.set({ ...current, notifyLive })
+  pluginStorage?.set(PREFERENCES_STORAGE_KEY, { ...current, notifyLive })
 }
 
 function normalizePreferenceTeamId(leagueId, value, fallback) {
@@ -397,6 +411,7 @@ function normalizePreferencesV2(value) {
     schemaVersion: PREFERENCES_SCHEMA_VERSION,
     activeLeagueId: PREFERENCE_LEAGUE_IDS.includes(source.activeLeagueId) ? source.activeLeagueId : defaults.activeLeagueId,
     dense: Boolean(source.dense),
+    notifyLive: typeof source.notifyLive === 'object' && source.notifyLive ? Object.fromEntries(PREFERENCE_LEAGUE_IDS.map(leagueId => [leagueId, Boolean(source.notifyLive?.[leagueId])])) : defaults.notifyLive,
     leagues: Object.fromEntries(PREFERENCE_LEAGUE_IDS.map(leagueId => [leagueId, normalizeLeaguePreferencesV2(leagueId, source.leagues?.[leagueId])]))
   }
 }
@@ -569,6 +584,17 @@ function nhlGameUrl(game) {
       } catch {}
       return ''
     }
+  }
+  const rawWeb = game?.links?.web
+  if (rawWeb != null) {
+    if (typeof rawWeb !== 'string') return ''
+    const link = rawWeb.trim()
+    if (link !== rawWeb || /[\\\u0000-\u001f\u007f]/.test(rawWeb)) return ''
+    try {
+      const target = new URL(link)
+      if (target.protocol === 'https:' && target.hostname === 'www.espn.com' && !target.username && !target.password && /^\/nhl\/game\/_\/gameId\/\d{9,12}(?:\/[a-z0-9-]+)?\/?$/i.test(target.pathname)) return target.toString()
+    } catch {}
+    return ''
   }
   const rawId = game?.id
   let id = ''
@@ -937,6 +963,18 @@ function openExternal(url) {
   window.open(url, '_blank', 'noopener,noreferrer')
 }
 
+async function copyLink(url, label = 'Link') {
+  if (!url) return
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(url)
+      host.notify({ kind: 'success', message: `${label} copied to clipboard` })
+      return
+    }
+  } catch { /* fall through to notify-only */ }
+  host.notify({ kind: 'info', message: url })
+}
+
 function useDialogFocusReturn() {
   const [returnTarget, setReturnTarget] = useState(null)
   return {
@@ -1242,7 +1280,8 @@ function useLeagueScoreboard(leagueId) {
   return useQuery({
     queryKey: [ID, 'live-scores', leagueId],
     queryFn: async () => adapter.normalizeScoreboard(await fetchEspn(adapter.scoreboardUrl())),
-    ...liveScoreQueryOptions()
+    ...liveScoreQueryOptions(),
+    gcTime: 30 * 60 * 1000
   })
 }
 
@@ -1265,6 +1304,7 @@ function useSchedule(abbr) {
       return { ...normalized, events, games: events }
     },
     staleTime: 2 * 60 * 1000,
+    gcTime: 30 * 60 * 1000,
     refetchOnWindowFocus: 'always',
     refetchOnReconnect: 'always',
     retry: 2
@@ -1275,6 +1315,17 @@ function useStats(abbr) {
   return useQuery({
     queryKey: [ID, 'stats', abbr],
     queryFn: () => fetchJson(`${API}/club-stats/${abbr}/now`),
+    staleTime: 10 * 60 * 1000,
+    retry: 2
+  })
+}
+
+function usePrivateNhlStats(abbr) {
+  const supported = typeof host.fetchPrivateData === 'function'
+  return useQuery({
+    queryKey: [ID, 'private-stats', abbr],
+    queryFn: () => host.fetchPrivateData(`/api/nhl/club-stats/${abbr}`),
+    enabled: supported,
     staleTime: 10 * 60 * 1000,
     retry: 2
   })
@@ -1391,6 +1442,11 @@ function LiveBadge({ game }) {
 function MiniGameCard({ game, focusTeam, compact = false }) {
   const away = game.awayTeam || {}
   const home = game.homeTeam || {}
+  const awayScore = typeof away.score === 'number' ? away.score : Number(away.score)
+  const homeScore = typeof home.score === 'number' ? home.score : Number(home.score)
+  const decided = gameIsFinal(game) && !Number.isNaN(awayScore) && !Number.isNaN(homeScore)
+  const awayWin = decided && awayScore > homeScore
+  const homeWin = decided && homeScore > awayScore
   return jsxs('button', {
     className: cn('nhl-game-card', compact && 'nhl-game-card-compact', gameIsLive(game) && 'is-live'),
     onClick: () => openExternal(nhlGameUrl(game)),
@@ -1404,7 +1460,7 @@ function MiniGameCard({ game, focusTeam, compact = false }) {
         ]
       }),
       jsxs('div', {
-        className: 'nhl-score-row',
+        className: cn('nhl-score-row', decided && (awayWin ? 'is-winner' : homeWin ? 'is-loser' : '')),
         children: [
           jsx(TeamMark, { abbr: away.abbrev, size: 'sm' }),
           jsx('strong', { className: focusTeam === away.abbrev ? 'text-foreground' : '', children: away.abbrev || 'TBD' }),
@@ -1412,7 +1468,7 @@ function MiniGameCard({ game, focusTeam, compact = false }) {
         ]
       }),
       jsxs('div', {
-        className: 'nhl-score-row',
+        className: cn('nhl-score-row', decided && (homeWin ? 'is-winner' : awayWin ? 'is-loser' : '')),
         children: [
           jsx(TeamMark, { abbr: home.abbrev, size: 'sm' }),
           jsx('strong', { className: focusTeam === home.abbrev ? 'text-foreground' : '', children: home.abbrev || 'TBD' }),
@@ -1771,22 +1827,54 @@ function StatCard({ label, value, detail }) {
   })
 }
 
-function nhlOverviewPlayers(stats, roster) {
+function nhlOverviewPlayers(stats, roster, officialOnly = false) {
   const official = [...(stats?.skaters || [])].sort((a, b) => (b.points || 0) - (a.points || 0)).slice(0, 5)
-  if (official.length) return official
+  if (official.length || officialOnly) return official
   return flattenAthletes(roster).flatMap(player => {
     const playerId = typeof player?.id === 'string' || typeof player?.id === 'number' ? String(player.id) : String(player?.uid || '').match(/~a:(\d+)/)?.[1]
     return playerId ? [{ ...player, kind: 'espn', playerId }] : []
   }).slice(0, 5)
 }
 
-function OverviewSection({ abbr, row, schedule, scores, stats, roster, news, onSelectPlayer }) {
+function divisionLeadersCard(standings, abbr) {
+  const row = (standings?.standings || []).find(item => standingsTeam(item) === abbr)
+  const divisionName = row?.divisionName || TEAM_BY_ABBR[abbr]?.division
+  if (!divisionName) return null
+  const division = (standings?.standings || []).filter(item => (item.divisionName || TEAM_BY_ABBR[standingsTeam(item)]?.division) === divisionName)
+  if (division.length < 2) return null
+  const ranked = [...division].sort((a, b) => (b.points ?? 0) - (a.points ?? 0)).slice(0, 3)
+  return jsxs('section', {
+    className: 'nhl-card',
+    children: [
+      jsx(SectionHeader, { icon: BarChart3, title: `${divisionName} leaders` }),
+      jsx('div', { className: 'nhl-leaders', children: ranked.map((item, index) => {
+        const teamAbbr = standingsTeam(item)
+        const isOwn = teamAbbr === abbr
+        return jsxs('button', {
+          'aria-label': `Open ${TEAM_BY_ABBR[teamAbbr]?.name || teamAbbr} division standings`,
+          className: cn('nhl-leader-row', isOwn && 'is-you'),
+          onClick: () => { setPrefs({ activeTeam: teamAbbr }); haptic('tap'); host.navigate(ROUTE) },
+          type: 'button',
+          children: [
+            jsx('span', { className: 'nhl-rank', children: index + 1 }),
+            jsx(TeamMark, { abbr: teamAbbr, size: 'sm' }),
+            jsxs('span', { className: 'min-w-0', children: [jsx('strong', { className: 'block truncate', children: TEAM_BY_ABBR[teamAbbr]?.name || teamAbbr }), jsx('small', { children: `${item.wins ?? 0}-${item.losses ?? 0}-${item.otLosses ?? 0}` })] }),
+            jsx('strong', { className: 'ml-auto', children: `${item.points ?? 0} P` })
+          ]
+        }, teamAbbr)
+      }) })
+    ]
+  })
+}
+
+function OverviewSection({ abbr, row, schedule, scores, stats, statsAuthoritative = false, roster, news, onSelectPlayer }) {
+  const standings = useStandings().data
   const allGames = schedule?.games || []
   const visibleGames = allGames.filter(game => currentNhlPreferences().showPreseason || game.gameType !== 1)
   const recent = visibleGames.filter(gameIsFinal).slice(-3).reverse()
   const live = visibleGames.find(game => gameHasTeam(game, abbr) && gameIsLive(game))
   const upcoming = visibleGames.filter(game => game.phase === 'scheduled').slice(0, 3)
-  const skaters = nhlOverviewPlayers(stats, roster)
+  const skaters = nhlOverviewPlayers(stats, roster, statsAuthoritative)
   const nonTradeStories = (news?.items || []).filter(story => !storyIsTradeRelated(story))
   const stories = nonTradeStories.filter(story => storyMatchesTeam(story, abbr)).slice(0, 4)
   return jsxs('div', {
@@ -1817,6 +1905,7 @@ function OverviewSection({ abbr, row, schedule, scores, stats, roster, news, onS
           })
         ]
       }),
+      divisionLeadersCard(standings, abbr),
       jsxs('section', {
         className: 'nhl-card',
         children: [
@@ -1995,6 +2084,14 @@ function resolveTradeTeams(story) {
   return { from: from || tagged.find(code => code !== to) || tagged[0] || null, to: to || tagged.find(code => code !== from) || tagged[1] || tagged[0] || null }
 }
 
+function conciseTradeReceivedPackage(value) {
+  const received = String(value || '').match(/\breceived\s+([^\n]+)/i)?.[1]?.trim() || ''
+  return received
+    .replace(/,\s+(?:who|which)\b[\s\S]*$/i, '')
+    .replace(/\.(?:\s|$)[\s\S]*$/, '')
+    .trim()
+}
+
 function tradePackages(story, detail) {
   const headline = `${story?.headline || story?.title || ''}`
   const text = tradeArticleText(story, detail)
@@ -2002,10 +2099,12 @@ function tradePackages(story, detail) {
   const acquisition = firstParagraph.match(/\b(?:has|have)\s+acquired\s+(.+?)\s+from\s+(?:the\s+)?(.+?)\s+in exchange for\s+(.+?)(?:\.|$)/i)
   if (acquisition) return { moved: acquisition[1].trim(), received: acquisition[3].trim() }
   const moved = headline.split(/\s+traded\s+/i)[0].trim() || 'Player rights / assets'
+  const headlineTradeFor = headline.match(/\btraded\b([\s\S]*?)\sfor\s+(.+)$/i)
+  const headlineReceived = headlineTradeFor && !headlineTradeFor[1].includes(',') ? headlineTradeFor[2].trim() : ''
   const receivedParagraph = text.split(/\n\s*\n/).find(paragraph => /\breceived\b/i.test(paragraph))
-  const received = receivedParagraph?.replace(/^.*?\breceived\s+/i, '').replace(/\.$/, '').trim()
+  const received = headlineReceived
+    || conciseTradeReceivedPackage(receivedParagraph)
     || firstParagraph.match(/\sfor\s+(.+?)(?:\.|$)/i)?.[1]?.trim()
-    || headline.match(/\sfor\s+(.+)$/i)?.[1]?.trim()
     || 'Return package not stated in summary'
   return { moved, received }
 }
@@ -2097,6 +2196,7 @@ function TradeTree({ detail, story, participants = [], onAsset, onPlayer, onTeam
     className: 'nhl-trade-tree',
     children: [
       jsxs('div', { className: 'nhl-trade-route', children: [jsx(TradeTeam, { abbr: teams.from, fallback: 'Sending club', onOpen: onTeam }), jsx(GitBranch, { className: 'size-5 text-(--ui-accent)' }), jsx(TradeTeam, { abbr: teams.to, fallback: 'Receiving club', onOpen: onTeam })] }),
+      jsx('hr', { className: 'trade-team-divider' }),
       jsxs('div', {
         className: 'nhl-trade-packages',
         children: [
@@ -2229,16 +2329,25 @@ function TradeSection({ abbr, news, query }) {
   const range = TRADE_RANGES.find(item => item.id === prefs.tradeRange) || TRADE_RANGES[2]
   const cutoff = range.days == null ? null : Date.now() - range.days * 24 * 60 * 60 * 1000
   const nhlItems = (query.data?.items || []).filter(story => storyMatchesTeam(story, abbr))
+  const identityKey = nhlItems.map(story => story._entityId || story.slug).join('|')
+  const identityQuery = useQuery({
+    enabled: query.isSuccess && Boolean(nhlItems.length),
+    queryKey: [ID, 'nhl-trade-official-identities', identityKey],
+    queryFn: () => enrichNhlTradeStories(nhlItems),
+    staleTime: 24 * 60 * 60 * 1000,
+    retry: 1
+  })
+  const enrichedNhlItems = identityQuery.data || nhlItems
   useEffect(() => {
-    if (query.isSuccess && nhlItems.length) recordTransactionGraph('nhl', normalizeNhlGraphMovements(abbr, nhlItems))
-  }, [abbr, query.data, query.isSuccess])
+    if (query.isSuccess && enrichedNhlItems.length) recordTransactionGraph('nhl', normalizeNhlGraphMovements(abbr, enrichedNhlItems))
+  }, [abbr, query.data, query.isSuccess, identityQuery.data])
   const ahlItems = prefs.includeAhl ? (news?.items || []).filter(story =>
     story.source === 'TheAHL.com' &&
     storyIsCompletedTrade(story) &&
     storyMatchesAhlTrade(story, abbr) &&
     (!cutoff || new Date(story.contentDate || 0).getTime() >= cutoff)
   ) : []
-  const items = [...new Map([...nhlItems, ...ahlItems].map(story => [story._entityId || story.slug, story])).values()]
+  const items = [...new Map([...enrichedNhlItems, ...ahlItems].map(story => [story._entityId || story.slug, story])).values()]
     .sort((a, b) => new Date(b.contentDate || 0) - new Date(a.contentDate || 0))
   return jsxs('div', {
     className: 'space-y-4',
@@ -2247,7 +2356,7 @@ function TradeSection({ abbr, news, query }) {
         className: 'nhl-trade-toolbar',
         children: [
           jsxs('span', { children: [jsx(GitBranch, { className: 'size-5' }), jsxs('span', { children: [jsx('strong', { children: 'Completed-trade ledger' }), jsx('small', { children: 'Confirmed trades only. Rumors, signings, waivers and reaction stories are excluded.' })] })] }),
-          jsx(SegmentedControl, { onChange: tradeRange => { setVisibleCount(24); setPrefs({ tradeRange }) }, options: TRADE_RANGES, value: prefs.tradeRange }),
+          jsxs('div', { className: 'trade-range-picker', children: [jsx('strong', { children: 'Timeline range' }), jsx(SegmentedControl, { onChange: tradeRange => { setVisibleCount(24); setPrefs({ tradeRange }) }, options: TRADE_RANGES, value: prefs.tradeRange })] }),
           jsx(Button, { onClick: openGraph, size: 'sm', variant: 'outline', children: 'Open transaction graph' })
         ]
       }),
@@ -2264,16 +2373,26 @@ function TradeSection({ abbr, news, query }) {
   })
 }
 
-function SourceManagerDialog({ open, onOpenChange }) {
-  const prefs = useNhlPreferences()
+function NewsSourceManagerDialog({ leagueId = 'nhl', open, onOpenChange }) {
+  const isNhl = leagueId === 'nhl'
+  const prefs = isNhl ? useNhlPreferences() : useSportPreferences()
   const [name, setName] = useState('')
   const [url, setUrl] = useState('')
   const [testing, setTesting] = useState(false)
   const [feedback, setFeedback] = useState(null)
+  const leagueLabel = isNhl ? 'NHL hockey' : (GENERIC_LEAGUES[leagueId]?.label || 'team')
+  const teamName = isNhl ? (TEAM_BY_ABBR[prefs.activeTeam]?.name || prefs.activeTeam) : (genericTeam(leagueId, prefs.favoriteTeams?.[leagueId] || prefs.activeTeams?.[leagueId])?.name || leagueLabel)
+  const SUGGESTED_FEEDS = isNhl
+    ? [
+        { name: 'The Hockey News', url: 'https://thehockeynews.com/rss' },
+        { name: 'NHL.com News', url: 'https://www.nhl.com/rss/news' },
+        { name: 'ESPN NHL', url: 'https://www.espn.com/espn/rss/nhl/news' }
+      ]
+    : []
 
-  const addSource = async () => {
-    const cleanName = name.trim()
-    const cleanUrl = url.trim()
+  const addSource = async (presetName, presetUrl) => {
+    const cleanName = (presetName ?? name).trim()
+    const cleanUrl = (presetUrl ?? url).trim()
     if (!cleanName || !/^https:\/\//i.test(cleanUrl)) {
       const message = 'Enter a source name and a valid HTTPS feed URL.'
       setFeedback({ kind: 'error', message })
@@ -2288,7 +2407,7 @@ function SourceManagerDialog({ open, onOpenChange }) {
     }
     setTesting(true)
     setFeedback({ kind: 'info', message: 'Testing this URL from the Hermes renderer…' })
-    const result = await inspectNewsSource({ name: cleanName, team: prefs.activeTeam, url: cleanUrl })
+    const result = await inspectNewsSource({ name: cleanName, team: isNhl ? prefs.activeTeam : (prefs.favoriteTeams?.[leagueId] || prefs.activeTeams?.[leagueId]), url: cleanUrl })
     setTesting(false)
     if (!result.ok) {
       setFeedback({ kind: 'error', message: result.error })
@@ -2296,12 +2415,11 @@ function SourceManagerDialog({ open, onOpenChange }) {
       return
     }
     const id = `custom-${Date.now().toString(36)}`
-    setPrefs(current => ({
+    setPrefsForLeague(leagueId, current => ({
       ...current,
       customNewsSources: [...current.customNewsSources, { id, name: cleanName.slice(0, 48), url: cleanUrl }],
       newsSources: { ...current.newsSources, [id]: true }
     }))
-    const teamName = TEAM_BY_ABBR[prefs.activeTeam]?.name || prefs.activeTeam
     const detail = `${result.total} article${result.total === 1 ? '' : 's'} verified · ${result.matches} currently match ${teamName}`
     setFeedback({ kind: result.matches ? 'success' : 'info', message: detail })
     setName('')
@@ -2309,11 +2427,13 @@ function SourceManagerDialog({ open, onOpenChange }) {
     host.notify({ kind: result.matches ? 'success' : 'info', message: `${cleanName} added to SportTracker. ${detail}.` })
   }
 
-  const removeSource = id => setPrefs(current => ({
+  const removeSource = id => setPrefsForLeague(leagueId, current => ({
     ...current,
     customNewsSources: current.customNewsSources.filter(source => source.id !== id),
     newsSources: Object.fromEntries(Object.entries(current.newsSources).filter(([key]) => key !== id))
   }))
+
+  const setPrefsForLeague = (lid, updater) => isNhl ? setPrefs(updater) : setSportPrefs(updater)
 
   return jsx(Dialog, {
     onOpenChange,
@@ -2323,7 +2443,7 @@ function SourceManagerDialog({ open, onOpenChange }) {
       children: [
         jsxs(DialogHeader, {
           children: [
-            jsx(DialogTitle, { children: 'Add a hockey news source' }),
+            jsx(DialogTitle, { children: `Add a ${leagueLabel} news source` }),
             jsx(DialogDescription, { children: 'Connect any browser-accessible RSS or Atom feed. New sources appear as toggles in the aggregator bar.' })
           ]
         }),
@@ -2334,9 +2454,15 @@ function SourceManagerDialog({ open, onOpenChange }) {
             jsxs('label', { children: [jsx('span', { children: 'RSS, Atom, or full CORS-proxy URL' }), jsx(Input, { disabled: testing, onChange: event => { setUrl(event.target.value); setFeedback(null) }, onKeyDown: event => { if (event.key === 'Enter' && !testing) addSource() }, placeholder: 'https://example.com/nhl.xml', value: url })] }),
             jsx('small', { children: 'SportTracker tests the exact URL from the Hermes renderer before saving it. A proxy URL must return raw RSS/Atom and may still reject the upstream domain.' }),
             feedback ? jsx('p', { 'aria-live': 'polite', className: cn('nhl-source-feedback', `is-${feedback.kind}`), role: 'status', children: feedback.message }) : null,
-            jsx(Button, { disabled: testing || !name.trim() || !url.trim(), onClick: addSource, children: testing ? 'Testing feed…' : 'Test & add' })
+            jsx(Button, { disabled: testing || !name.trim() || !url.trim(), onClick: () => addSource(), children: testing ? 'Testing feed…' : 'Test & add' })
           ]
         }),
+        SUGGESTED_FEEDS.length ? jsxs('div', {
+          className: 'nhl-custom-source-list',
+          children: [jsx('strong', { children: 'Suggested feeds' }), ...SUGGESTED_FEEDS.map(feed => jsxs('div', {
+            children: [jsxs('span', { children: [jsx('strong', { children: feed.name }), jsx('small', { children: feed.url })] }), jsx(IconButton, { label: `Add ${feed.name}`, disabled: testing || prefs.customNewsSources.some(source => source.url === feed.url), onClick: () => addSource(feed.name, feed.url), children: jsx(Plus, { className: 'size-4' }) })]
+          }, feed.url))]
+        }) : null,
         prefs.customNewsSources.length ? jsxs('div', {
           className: 'nhl-custom-source-list',
           children: [jsx('strong', { children: 'Custom sources' }), ...prefs.customNewsSources.map(source => jsxs('div', {
@@ -2393,12 +2519,13 @@ function NewsSection({ abbr, news }) {
               }),
               jsxs('button', { className: 'nhl-source-add', onClick: () => setManagerOpen(true), type: 'button', children: [jsx(Plus, { className: 'size-3' }), 'Add source'] })
             ]
-          })
+          }),
+          jsx('button', { className: 'nhl-source-add', onClick: () => setManagerOpen(true), title: 'Manage news sources', type: 'button', children: jsx(Settings, { className: 'size-3.5' }) })
         ]
       }),
       jsx(AffiliateToggle, { abbr }),
       jsx(NewsGrid, { stories: deduped.slice(0, 30), team: abbr }),
-      jsx(SourceManagerDialog, { onOpenChange: setManagerOpen, open: managerOpen })
+      jsx(NewsSourceManagerDialog, { leagueId: 'nhl', onOpenChange: setManagerOpen, open: managerOpen })
     ]
   })
 }
@@ -2510,11 +2637,15 @@ function NhlWorkspace({ compact = false }) {
   const [pickerOpen, setPickerOpen] = useState(false)
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [selectedPlayer, setSelectedPlayer] = useState(null)
+  const [mySportsOpen, setMySportsOpen] = useState(false)
+  const [playerSearchOpen, setPlayerSearchOpen] = useState(false)
   const standingsQuery = useStandings()
   const scoresQuery = useScores()
   const scheduleQuery = useSchedule(prefs.activeTeam)
   const nhlEspnTeamId = providerTeamId('nhl', prefs.activeTeam, 'espn')
   const rosterQuery = useGenericRoster(NHL_ESPN_LEAGUE, nhlEspnTeamId)
+  const privateStatsSupported = typeof host.fetchPrivateData === 'function'
+  const statsQuery = usePrivateNhlStats(prefs.activeTeam)
   const newsQuery = useNews()
   const tradesQuery = useTrades(!compact && prefs.section === 'trades')
 
@@ -2559,7 +2690,7 @@ function NhlWorkspace({ compact = false }) {
             jsx(IconButton, { label: 'NHL Center settings', onClick: () => setSettingsOpen(true), children: jsx(Settings, { className: 'size-3.5' }) })
           ]
         }),
-        jsx(SportSwitcher, { compact: true }),
+        jsx(SportSwitcher, { compact: true, onOpenMySports: () => setMySportsOpen(true), onOpenPlayerSearch: () => setPlayerSearchOpen(true) }),
         jsx(TeamTabs, { onSearch: () => setPickerOpen(true) }),
         jsx(ScrollArea, {
           className: 'min-h-0 flex-1',
@@ -2583,7 +2714,9 @@ function NhlWorkspace({ compact = false }) {
           })
         }),
         jsx(TeamPickerDialog, { onOpenChange: setPickerOpen, open: pickerOpen }),
-        jsx(SettingsDialog, { onOpenChange: setSettingsOpen, open: settingsOpen })
+        jsx(SettingsDialog, { onOpenChange: setSettingsOpen, open: settingsOpen }),
+        jsx(MySportsDialog, { onOpenChange: setMySportsOpen, open: mySportsOpen }),
+        jsx(PlayerSearchDialog, { onOpenChange: setPlayerSearchOpen, open: playerSearchOpen })
       ]
     })
   }
@@ -2591,7 +2724,7 @@ function NhlWorkspace({ compact = false }) {
   let content = null
   if (hasError) content = jsx(DataError, { onRetry: refresh })
   else if (isLoading) content = jsxs('div', { className: 'space-y-3', children: [jsx(LoadingBlock, { className: 'h-28' }), jsx(LoadingBlock, { className: 'h-56' }), jsx(LoadingBlock, { className: 'h-56' })] })
-  else if (prefs.section === 'overview') content = jsx(OverviewSection, { abbr: prefs.activeTeam, news, onSelectPlayer: setSelectedPlayer, roster: rosterQuery.data, row, schedule, scores })
+  else if (prefs.section === 'overview') content = jsx(OverviewSection, { abbr: prefs.activeTeam, news, onSelectPlayer: setSelectedPlayer, roster: rosterQuery.data, row, schedule, scores, stats: statsQuery.data, statsAuthoritative: privateStatsSupported })
   else if (prefs.section === 'games') content = jsx(GamesSection, { abbr: prefs.activeTeam, schedule, scores })
   else if (prefs.section === 'news') content = newsQuery.isError ? jsx(DataError, { onRetry: refresh }) : jsx(NewsSection, { abbr: prefs.activeTeam, news })
   else if (prefs.section === 'trades') content = jsx(TradeSection, { abbr: prefs.activeTeam, news, query: tradesQuery })
@@ -2625,10 +2758,11 @@ function NhlWorkspace({ compact = false }) {
           })
         ]
       }),
-      jsx(SportSwitcher, {}),
+      jsx(SportSwitcher, { onOpenMySports: () => setMySportsOpen(true), onOpenPlayerSearch: () => setPlayerSearchOpen(true) }),
       jsx(TeamTabs, { onSearch: () => setPickerOpen(true) }),
       jsx(SecondaryShortcuts, {}),
       jsx(LeagueTicker, { activeTeam: prefs.activeTeam, scores }),
+      jsx(FollowedScoreboard, { league: LEAGUE_ADAPTERS.nhl }),
       jsx(TeamHero, { abbr: prefs.activeTeam, liveGame: activeScore, nextGame, row }),
       jsxs('div', {
         className: 'nhl-viewbar',
@@ -2640,7 +2774,9 @@ function NhlWorkspace({ compact = false }) {
       jsx(ScrollArea, { className: 'min-h-0 flex-1', children: jsx('main', { className: 'nhl-content', children: content }) }),
       jsx(TeamPickerDialog, { onOpenChange: setPickerOpen, open: pickerOpen }),
       jsx(SettingsDialog, { onOpenChange: setSettingsOpen, open: settingsOpen }),
-      jsx(PlayerProfileDialog, { onOpenChange: next => { if (!next) setSelectedPlayer(null) }, open: Boolean(selectedPlayer), selection: selectedPlayer })
+      jsx(PlayerProfileDialog, { onOpenChange: next => { if (!next) setSelectedPlayer(null) }, open: Boolean(selectedPlayer), selection: selectedPlayer }),
+      jsx(MySportsDialog, { onOpenChange: setMySportsOpen, open: mySportsOpen }),
+      jsx(PlayerSearchDialog, { onOpenChange: setPlayerSearchOpen, open: playerSearchOpen })
     ]
   })
 }
@@ -2721,9 +2857,110 @@ function StatusChip() {
   })
 }
 
+const CSS_EXTRA = `
+.nhl-game-card{display:flex;flex-direction:column;gap:7px;border:1px solid var(--ui-stroke-secondary);border-radius:9px;background:var(--ui-bg-secondary);padding:10px 11px;color:inherit;font:inherit;text-align:left;cursor:pointer;transition:border-color .15s,background .15s,transform .15s,box-shadow .15s}
+.nhl-game-card:hover{border-color:color-mix(in srgb,var(--ui-accent) 55%,var(--ui-stroke-secondary));background:color-mix(in srgb,var(--ui-accent) 6%,var(--ui-bg-secondary));transform:translateY(-1px)}
+.nhl-game-card:focus-visible{outline:2px solid var(--ui-accent);outline-offset:2px}
+.nhl-game-card.is-live{border-color:color-mix(in srgb,var(--ui-danger) 50%,var(--ui-stroke-secondary));box-shadow:0 0 0 1px color-mix(in srgb,var(--ui-danger) 22%,transparent)}
+.nhl-game-meta{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.nhl-score-row{display:flex;align-items:center;gap:8px;font-size:11px}
+.nhl-score-row strong{font-size:12px;font-weight:600;color:var(--ui-text-secondary)}
+.nhl-score-row strong.text-foreground,.nhl-score-row.is-winner strong{color:var(--ui-text-primary);font-weight:700}
+.nhl-score-row.is-loser strong{color:var(--ui-text-quaternary)}
+.nhl-score{margin-left:auto;font-variant-numeric:tabular-nums;font-weight:700;font-size:14px;color:var(--ui-text-primary)}
+.nhl-score-row.is-winner .nhl-score{color:var(--ui-accent)}
+.nhl-live-pill{display:inline-flex;align-items:center;gap:5px;color:var(--ui-danger);font-weight:700;font-size:9px;letter-spacing:.06em}
+.nhl-live-pill::before{content:'';width:7px;height:7px;border-radius:50%;background:var(--ui-danger);animation:nhl-pulse 1.4s ease-in-out infinite}
+@keyframes nhl-pulse{0%{box-shadow:0 0 0 0 color-mix(in srgb,var(--ui-danger) 60%,transparent)}70%{box-shadow:0 0 0 6px transparent}100%{box-shadow:0 0 0 0 transparent}}
+.sport-score-tile,.sport-game-card,.sport-story,.sport-player-button,.nhl-team-tab,.sport-team-tab,.nhl-tab-close,.sport-switch,.nhl-status-chip:focus-visible{outline:2px solid var(--ui-accent);outline-offset:2px}
+.sport-score-tile:focus-visible,.sport-game-card:focus-visible,.sport-story:focus-visible,.sport-player-button:focus-visible{outline:2px solid var(--ui-accent);outline-offset:2px}
+.nhl-team-tab,.sport-team-tab{min-height:36px;gap:7px;padding-inline:10px}
+.sport-team-tab{min-height:38px}
+.sport-switch{min-height:30px;padding-inline:10px}
+.nhl-feed-banner{display:flex;gap:12px;align-items:flex-start;border:1px solid color-mix(in srgb,var(--ui-accent) 35%,var(--ui-stroke-secondary));border-radius:10px;background:color-mix(in srgb,var(--ui-accent) 7%,var(--ui-bg-secondary));padding:12px 14px}
+.nhl-feed-banner strong{font-size:13px;color:var(--ui-text-primary)}
+.nhl-feed-banner small{color:var(--ui-text-tertiary);font-size:10px;line-height:1.4}
+.nhl-source-toggle,.nhl-source-add{min-height:26px;border-radius:6px}
+.nhl-banner-cta{background:var(--ui-accent);color:var(--ui-bg-primary)}
+.nhl-banner-cta:hover{background:color-mix(in srgb,var(--ui-accent) 88%,black)}
+.trade-team-divider{height:1px;margin:14px 0;border:0;background:var(--ui-stroke-secondary)}
+.sport-news-copy{margin-left:auto;display:inline-flex;align-items:center;gap:4px;border-radius:6px;padding:4px 7px;color:var(--ui-text-quaternary);transition:background .15s,color .15s}
+.sport-news-copy:hover{background:var(--chrome-action-hover);color:var(--ui-text-primary)}
+.sport-news-copy:focus-visible{outline:2px solid var(--ui-accent);outline-offset:2px}
+.sport-story{position:relative}
+.sport-story-actions{position:absolute;top:8px;right:8px;display:flex;gap:4px;opacity:0;transition:opacity .15s}
+.sport-story:hover .sport-story-actions,.sport-story:focus-within .sport-story-actions{opacity:1}
+.sport-score-card{display:flex;flex-direction:column;gap:7px;border:1px solid var(--ui-stroke-secondary);border-radius:9px;background:var(--ui-bg-secondary);padding:9px 10px;cursor:pointer;color:inherit;font:inherit;text-align:left;transition:border-color .15s,background .15s,transform .15s}
+.sport-score-card:hover{border-color:color-mix(in srgb,var(--ui-accent) 55%,var(--ui-stroke-secondary));background:color-mix(in srgb,var(--ui-accent) 6%,var(--ui-bg-secondary));transform:translateY(-1px)}
+.sport-score-card:focus-visible{outline:2px solid var(--ui-accent);outline-offset:2px}
+.sport-score-card.is-live{border-color:color-mix(in srgb,var(--ui-danger) 50%,var(--ui-stroke-secondary));box-shadow:0 0 0 1px color-mix(in srgb,var(--ui-danger) 22%,transparent)}
+.sport-score-card-meta{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.sport-score-card-row{display:flex;align-items:center;gap:7px;font-size:11px}
+.sport-score-card-row strong{font-size:12px;font-weight:700;color:var(--ui-text-primary)}
+.sport-score-card .nhl-score{margin-left:auto;font-variant-numeric:tabular-nums;font-weight:700;font-size:14px;color:var(--ui-text-primary)}
+.sport-score-card-row.is-winner strong,.sport-score-card-row.is-winner .nhl-score{color:var(--ui-accent)}
+.sport-score-card-row.is-loser strong{color:var(--ui-text-quaternary)}
+.followed-strip{display:flex;flex-direction:column;gap:8px;border:1px solid var(--ui-stroke-secondary);border-radius:11px;background:var(--ui-bg-secondary);padding:12px 14px}
+.followed-strip-head{display:flex;align-items:baseline;justify-content:space-between;gap:12px}
+.followed-strip-head h4{margin:0;color:var(--ui-text-primary);font-size:11px;font-weight:650}
+.followed-strip-head small{color:var(--ui-text-tertiary);font-size:9px}
+.followed-strip-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(190px,1fr));gap:8px}
+.my-sports-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(230px,1fr));gap:10px;padding:14px}
+.my-sports-card{display:flex;flex-direction:column;gap:8px;border:1px solid var(--ui-stroke-secondary);border-radius:10px;background:var(--ui-bg-primary);padding:11px;cursor:pointer;color:inherit;font:inherit;text-align:left;transition:border-color .15s,background .15s}
+.my-sports-card:hover{border-color:color-mix(in srgb,var(--ui-accent) 55%,var(--ui-stroke-secondary));background:color-mix(in srgb,var(--ui-accent) 6%,var(--ui-bg-secondary))}
+.my-sports-card:focus-visible{outline:2px solid var(--ui-accent);outline-offset:2px}
+.my-sports-card-head{display:flex;align-items:center;gap:9px}
+.my-sports-card-head strong{font-size:12px}
+.my-sports-card-row{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:10px;color:var(--ui-text-tertiary)}
+.my-sports-card-row b{font-variant-numeric:tabular-nums;color:var(--ui-text-primary);font-size:11px}
+.my-sports-league{display:flex;align-items:center;gap:5px;font-size:10px;color:var(--ui-text-secondary)}
+.my-sports-empty{display:flex;flex-direction:column;align-items:center;gap:10px;padding:32px 16px;text-align:center}
+.player-search-input{width:100%}
+.player-search-results{display:flex;flex-direction:column;gap:6px;margin-top:10px;max-height:340px;overflow-y:auto}
+.player-search-row{display:flex;align-items:center;gap:10px;border:1px solid var(--ui-stroke-secondary);border-radius:8px;background:var(--ui-bg-primary);padding:8px 10px;cursor:pointer;color:inherit;font:inherit;text-align:left;transition:border-color .15s,background .15s}
+.player-search-row:hover{border-color:color-mix(in srgb,var(--ui-accent) 55%,var(--ui-stroke-secondary));background:color-mix(in srgb,var(--ui-accent) 7%,var(--ui-bg-primary))}
+.player-search-row:focus-visible{outline:2px solid var(--ui-accent);outline-offset:2px}
+.leaderboard-list{display:flex;flex-direction:column;gap:6px}
+.leaderboard-row{display:flex;align-items:center;gap:9px;border:1px solid var(--ui-stroke-secondary);border-radius:7px;padding:8px 10px}
+.leaderboard-row .leaderboard-rank{width:20px;text-align:center;color:var(--ui-text-tertiary);font-variant-numeric:tabular-nums;font-weight:700}
+.leaderboard-row strong{font-size:11px}
+.leaderboard-row .leaderboard-stat{margin-left:auto;font-variant-numeric:tabular-nums;font-weight:700;color:var(--ui-accent)}
+.sport-record-strip strong{color:var(--ui-accent)}
+@media(max-width:620px){.followed-strip-grid{grid-template-columns:1fr}.my-sports-grid{grid-template-columns:1fr}}
+.sport-score-card{display:flex;flex-direction:column;gap:6px;border:1px solid var(--ui-stroke-secondary);border-radius:10px;background:var(--ui-bg-secondary);padding:10px 11px;text-align:left;transition:border-color .15s ease,background .15s ease}
+.sport-score-card:hover{border-color:var(--ui-accent);background:color-mix(in srgb,var(--ui-accent) 5%,var(--ui-bg-secondary))}
+.sport-score-card.is-live{border-color:color-mix(in srgb,var(--ui-live,#22c55e) 55%,var(--ui-stroke-secondary));box-shadow:0 0 0 1px color-mix(in srgb,var(--ui-live,#22c55e) 35%,transparent)}
+.sport-score-card-meta{display:flex;align-items:center;justify-content:space-between;color:var(--ui-text-tertiary);font-size:10px;font-weight:600;letter-spacing:.02em;text-transform:uppercase}
+.sport-score-card-row{display:flex;align-items:center;gap:8px}
+.sport-score-card-row strong{font-size:12px;color:var(--ui-text-primary)}
+.sport-score-card-row .nhl-score{margin-left:auto;font-variant-numeric:tabular-nums;font-weight:700;color:var(--ui-text-primary)}
+.sport-score-card-row.is-winner strong{color:var(--ui-accent)}
+.sport-score-card-row.is-winner .nhl-score{color:var(--ui-accent)}
+.sport-score-card-row.is-loser{opacity:.55}
+.followed-notify{display:inline-flex;align-items:center;gap:6px;margin-left:auto;color:var(--ui-text-tertiary);font-size:11px;font-weight:600;cursor:pointer}
+.followed-notify span{white-space:nowrap}
+.my-sports-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:10px;padding:4px 16px 18px}
+.my-sports-card{display:flex;flex-direction:column;gap:9px;border:1px solid var(--ui-stroke-secondary);border-radius:11px;background:var(--ui-bg-secondary);padding:13px;text-align:left;transition:border-color .15s ease,background .15s ease}
+.my-sports-card:hover{border-color:var(--ui-accent);background:color-mix(in srgb,var(--ui-accent) 5%,var(--ui-bg-secondary))}
+.my-sports-card.is-live{border-color:color-mix(in srgb,var(--ui-live,#22c55e) 55%,var(--ui-stroke-secondary));box-shadow:0 0 0 1px color-mix(in srgb,var(--ui-live,#22c55e) 35%,transparent)}
+.my-sports-card-head{display:flex;align-items:center;gap:9px}
+.my-sports-card-head strong{font-size:13px;color:var(--ui-text-primary);line-height:1.2}
+.my-sports-league{display:inline-flex;align-items:center;gap:4px;color:var(--ui-text-tertiary);font-size:11px;font-weight:600}
+.my-sports-card-row{display:flex;align-items:baseline;justify-content:space-between;gap:8px;border-top:1px solid var(--ui-stroke-secondary);padding-top:8px;color:var(--ui-text-tertiary);font-size:11px}
+.my-sports-card-row b{color:var(--ui-text-primary);font-variant-numeric:tabular-nums}
+.my-sports-empty{display:flex;flex-direction:column;align-items:center;gap:7px;padding:48px 24px;text-align:center;color:var(--ui-text-tertiary)}
+.player-search-input{margin-top:5px}
+.player-search-results{display:flex;flex-direction:column;gap:6px;max-height:340px;overflow-y:auto;margin-top:4px}
+.player-search-row{display:flex;flex-direction:column;align-items:flex-start;gap:2px;border:1px solid var(--ui-stroke-secondary);border-radius:8px;background:var(--ui-bg-secondary);padding:9px 11px;text-align:left}
+.player-search-row:hover{border-color:var(--ui-accent);background:color-mix(in srgb,var(--ui-accent) 6%,var(--ui-bg-secondary))}
+.player-search-row strong{font-size:13px;color:var(--ui-text-primary)}
+.player-search-row small{color:var(--ui-text-tertiary);font-size:11px}
+.player-search-row .my-sports-league{margin-top:3px}
+`
+
 const CSS = `
 .nhl-center{--nhl-gap:14px;height:100%;min-height:0;color:var(--ui-text-primary);font-size:12px}.nhl-center *{box-sizing:border-box}.nhl-center button{font:inherit}.nhl-center.is-dense{--nhl-gap:9px}.nhl-page{display:flex;flex-direction:column;overflow:hidden}.nhl-muted,.nhl-center small{color:var(--ui-text-tertiary)}.nhl-icon-button{display:inline-flex;height:28px;width:28px;flex:none;align-items:center;justify-content:center;border-radius:5px;color:var(--ui-text-tertiary);transition:background .15s,color .15s}.nhl-icon-button:hover{background:var(--chrome-action-hover);color:var(--ui-text-primary)}.nhl-topbar{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:12px 18px 9px}.nhl-title,.nhl-top-actions,.nhl-brand,.nhl-compare-toggle{display:flex;align-items:center}.nhl-title{gap:9px}.nhl-title>span:last-child{display:flex;flex-direction:column}.nhl-title strong{font-size:14px}.nhl-title small{font-size:10px;letter-spacing:.04em;text-transform:uppercase}.nhl-brand-icon{display:flex;height:30px;width:30px;align-items:center;justify-content:center;border:1px solid var(--ui-stroke-secondary);border-radius:8px;background:var(--ui-bg-secondary);color:var(--ui-accent)}.nhl-top-actions{gap:6px}.nhl-compare-toggle{gap:6px;margin-right:4px;color:var(--ui-text-secondary)}.nhl-tabs-shell{display:flex;min-height:35px;align-items:end;border-bottom:1px solid var(--ui-stroke-secondary);padding:0 14px}.nhl-team-tabs{display:flex;min-width:0;flex:1;gap:2px;overflow-x:auto}.nhl-team-tab{display:flex;height:34px;flex:none;align-items:center;gap:6px;border-bottom:2px solid transparent;padding:0 9px;color:var(--ui-text-tertiary);transition:background .15s,color .15s}.nhl-team-tab:hover{background:var(--chrome-action-hover);color:var(--ui-text-primary)}.nhl-team-tab.is-active{border-bottom-color:var(--ui-accent);color:var(--ui-text-primary)}.nhl-tab-close{display:flex;border-radius:3px;padding:2px}.nhl-tab-close:hover{background:var(--ui-bg-tertiary)}.nhl-team-mark{display:inline-flex;flex:none;align-items:center;justify-content:center;border:1px solid var(--ui-stroke-secondary);border-radius:50%;background:var(--ui-bg-secondary);overflow:hidden}.nhl-team-mark img{height:78%;width:78%;object-fit:contain}.nhl-team-mark-xs{height:18px;width:18px}.nhl-team-mark-sm{height:25px;width:25px}.nhl-team-mark-md{height:34px;width:34px}.nhl-team-mark-lg{height:48px;width:48px}.nhl-team-mark-xl{height:72px;width:72px}.nhl-shortcuts{display:flex;align-items:center;gap:5px;padding:6px 18px 0;color:var(--ui-text-quaternary);font-size:10px;text-transform:uppercase;letter-spacing:.05em}.nhl-shortcuts button{display:flex;align-items:center;gap:4px;border-radius:999px;padding:3px 7px;background:var(--ui-bg-secondary);color:var(--ui-text-secondary)}.nhl-shortcuts button:hover{color:var(--ui-text-primary)}.nhl-ticker{padding:9px 18px 0}.nhl-section-label{display:flex;align-items:center;gap:5px;margin-bottom:5px;color:var(--ui-text-quaternary);font-size:10px;font-weight:600;text-transform:uppercase;letter-spacing:.06em}.nhl-ticker-scroll{display:flex;gap:7px;overflow-x:auto;padding-bottom:3px}.nhl-game-card{display:flex;min-width:170px;flex-direction:column;gap:5px;border:1px solid var(--ui-stroke-secondary);border-radius:7px;background:var(--ui-bg-secondary);padding:9px;text-align:left;transition:border-color .15s,background .15s}.nhl-game-card:hover{border-color:var(--ui-accent);background:var(--chrome-action-hover)}.nhl-game-card.is-live{border-color:var(--ui-accent)}.nhl-game-card-compact{min-width:156px;padding:7px}.nhl-game-meta,.nhl-game-footer,.nhl-score-row{display:flex;align-items:center}.nhl-game-meta,.nhl-game-footer{justify-content:space-between;color:var(--ui-text-tertiary);font-size:10px}.nhl-score-row{gap:6px}.nhl-score-row strong{font-size:11px;color:var(--ui-text-secondary)}.nhl-score{margin-left:auto;font-size:14px;font-weight:700}.nhl-live-pill{display:inline-flex;align-items:center;border-radius:999px;background:color-mix(in srgb,var(--ui-accent) 16%,transparent);padding:2px 6px;color:var(--ui-accent);font-size:9px;font-weight:700;letter-spacing:.04em}.nhl-hero{display:flex;align-items:center;justify-content:space-between;gap:22px;margin:12px 18px 0;border:1px solid var(--ui-stroke-secondary);border-radius:10px;background:linear-gradient(120deg,var(--ui-bg-secondary),color-mix(in srgb,var(--ui-accent) 8%,var(--ui-bg-secondary)));padding:16px 18px}.nhl-hero-team{display:flex;min-width:0;align-items:center;gap:14px}.nhl-kicker{display:block;color:var(--ui-text-quaternary);font-size:9px;font-weight:700;letter-spacing:.08em;text-transform:uppercase}.nhl-hero h1{margin:1px 0 5px;font-size:21px;line-height:1.1}.nhl-hero-record{display:flex;align-items:center;gap:7px;color:var(--ui-text-tertiary)}.nhl-hero-record strong{font-size:14px;color:var(--ui-text-primary)}.nhl-hero-record span+span:before{content:'·';margin-right:7px}.nhl-next-game{display:flex;min-width:210px;align-items:center;justify-content:space-between;gap:14px;border:1px solid var(--ui-stroke-secondary);border-radius:7px;background:var(--ui-bg-primary);padding:10px 12px;text-align:left}.nhl-next-game:hover,.nhl-next-game.is-live{border-color:var(--ui-accent)}.nhl-next-game span{display:flex;flex-direction:column}.nhl-next-game small{font-size:9px;letter-spacing:.05em}.nhl-next-game strong{font-size:13px}.nhl-viewbar{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:10px 18px 8px}.nhl-segments{max-width:100%;overflow-x:auto}.nhl-updated{color:var(--ui-text-quaternary);font-size:10px}.nhl-content{margin:0 auto;width:100%;max-width:1320px;padding:2px 18px 24px}.nhl-dashboard-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:var(--nhl-gap)}.nhl-card{min-width:0;border:1px solid var(--ui-stroke-secondary);border-radius:8px;background:var(--ui-bg-secondary);padding:12px}.nhl-card-span-2{grid-column:span 2}.nhl-section-header{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:10px}.nhl-section-header h2{display:flex;align-items:center;gap:6px;margin:0;font-size:12px;font-weight:650}.nhl-link{display:inline-flex;align-items:center;gap:3px;color:var(--ui-accent);font-size:10px}.nhl-link:hover{text-decoration:underline}.nhl-game-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:8px}.nhl-game-grid .nhl-game-card{min-width:0}.nhl-stat-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:7px}.nhl-stat-card{display:flex;min-height:70px;flex-direction:column;justify-content:center;border:1px solid var(--ui-stroke-secondary);border-radius:6px;padding:8px}.nhl-stat-card>span{color:var(--ui-text-tertiary);font-size:9px;text-transform:uppercase;letter-spacing:.05em}.nhl-stat-card strong{font-size:18px}.nhl-stat-card small{font-size:9px}.nhl-leaders{display:flex;flex-direction:column}.nhl-leader-row{display:flex;align-items:center;gap:8px;border-top:1px solid var(--ui-stroke-secondary);padding:5px 2px}.nhl-leader-row:first-child{border-top:0}.nhl-leader-row img{height:30px;width:30px;border-radius:50%;background:var(--ui-bg-tertiary);object-fit:cover}.nhl-leader-row small{font-size:9px}.nhl-rank{width:12px;color:var(--ui-text-quaternary);text-align:center}.nhl-news-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:10px}.nhl-news-grid.is-compact{grid-template-columns:repeat(auto-fit,minmax(190px,1fr))}.nhl-story{display:flex;min-height:250px;cursor:pointer;flex-direction:column;overflow:hidden;border:1px solid var(--ui-stroke-secondary);border-radius:7px;background:var(--ui-bg-primary);transition:border-color .15s,transform .15s}.nhl-story:hover{border-color:var(--ui-accent);transform:translateY(-1px)}.nhl-story>img,.nhl-story-placeholder{height:112px;width:100%;object-fit:cover;background:var(--ui-bg-tertiary)}.nhl-story-placeholder{display:flex;align-items:center;justify-content:center;color:var(--ui-text-quaternary)}.nhl-story-body{display:flex;min-height:132px;flex:1;flex-direction:column;gap:7px;padding:10px}.nhl-story-meta{display:flex;align-items:center;justify-content:space-between;color:var(--ui-text-quaternary);font-size:9px}.nhl-story h3{display:-webkit-box;overflow:hidden;margin:0;font-size:12px;line-height:1.35;-webkit-box-orient:vertical;-webkit-line-clamp:3}.nhl-story p{display:-webkit-box;overflow:hidden;margin:0;color:var(--ui-text-tertiary);font-size:10px;line-height:1.45;-webkit-box-orient:vertical;-webkit-line-clamp:4}.nhl-feed-banner{display:flex;align-items:center;gap:10px;border:1px solid var(--ui-stroke-secondary);border-radius:8px;background:var(--ui-bg-secondary);padding:11px 13px}.nhl-feed-banner>span{min-width:0;flex:1}.nhl-feed-banner small{display:block}.nhl-schedule-list{display:flex;flex-direction:column}.nhl-schedule-row{display:flex;align-items:center;gap:10px;border-top:1px solid var(--ui-stroke-secondary);padding:8px 4px}.nhl-schedule-row:first-child{border-top:0}.nhl-schedule-row:hover{background:var(--chrome-action-hover)}.nhl-date-box{display:flex;width:34px;flex:none;flex-direction:column;align-items:center;border-right:1px solid var(--ui-stroke-secondary)}.nhl-date-box strong{font-size:14px}.nhl-date-box small{font-size:8px;text-transform:uppercase}.nhl-roster-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:7px}.nhl-player-card{display:flex;align-items:center;gap:8px;border:1px solid var(--ui-stroke-secondary);border-radius:6px;padding:6px 8px}.nhl-player-card>img,.nhl-player-placeholder{height:38px;width:38px;flex:none;border-radius:50%;background:var(--ui-bg-tertiary);object-fit:cover}.nhl-player-card small{font-size:9px}.nhl-compare-table-wrap{overflow:auto}.nhl-compare-table{width:100%;border-collapse:collapse;white-space:nowrap}.nhl-compare-table th,.nhl-compare-table td{border-bottom:1px solid var(--ui-stroke-secondary);padding:9px 10px;text-align:right}.nhl-compare-table th{color:var(--ui-text-quaternary);font-size:9px;font-weight:600;text-transform:uppercase}.nhl-compare-table th:first-child,.nhl-compare-table td:first-child{text-align:left}.nhl-compare-table tbody tr{cursor:pointer}.nhl-compare-table tbody tr:hover{background:var(--chrome-action-hover)}.nhl-compare-team{display:flex;align-items:center;gap:7px}.nhl-table-note{margin:9px 2px 0;color:var(--ui-text-quaternary);font-size:9px}.nhl-empty{display:flex;min-height:150px;flex-direction:column;align-items:center;justify-content:center;gap:6px;text-align:center;color:var(--ui-text-secondary)}.nhl-empty>span{max-width:360px;color:var(--ui-text-tertiary)}.nhl-picker{display:flex;flex-direction:column}.nhl-search-field{display:flex;align-items:center;gap:6px;border:1px solid var(--ui-stroke-secondary);border-radius:6px;padding:0 8px;color:var(--ui-text-tertiary)}.nhl-search-field:focus-within{border-color:var(--ui-accent)}.nhl-search-field input{border:0;background:transparent;box-shadow:none}.nhl-team-picker-list{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:3px;padding-top:10px}.nhl-picker-row{display:grid;grid-template-columns:auto minmax(0,1fr) auto;align-items:center;gap:9px;border-radius:6px;padding:7px 9px}.nhl-picker-row:hover{background:var(--chrome-action-hover)}.nhl-setting-title{margin:0 0 2px;font-size:12px}.nhl-choice{display:flex;flex-direction:column;gap:7px}.nhl-choice-grid{display:grid;grid-template-columns:repeat(8,minmax(0,1fr));gap:4px}.nhl-choice-team{display:flex;min-width:0;flex-direction:column;align-items:center;gap:3px;border:1px solid var(--ui-stroke-secondary);border-radius:5px;padding:5px 2px;color:var(--ui-text-tertiary)}.nhl-choice-team:hover,.nhl-choice-team.is-selected{border-color:var(--ui-accent);color:var(--ui-text-primary)}.nhl-secondary-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:4px}.nhl-secondary-team{display:flex;min-width:0;align-items:center;gap:7px;border:1px solid var(--ui-stroke-secondary);border-radius:5px;padding:5px 7px;color:var(--ui-text-secondary)}.nhl-secondary-team:hover,.nhl-secondary-team.is-selected{border-color:var(--ui-accent);background:color-mix(in srgb,var(--ui-accent) 8%,transparent)}.nhl-setting-list{border:1px solid var(--ui-stroke-secondary);border-radius:7px}.nhl-setting-toggle{display:flex;align-items:center;justify-content:space-between;gap:15px;border-top:1px solid var(--ui-stroke-secondary);padding:10px 12px}.nhl-setting-toggle:first-child{border-top:0}.nhl-pane{display:flex;flex-direction:column;overflow:hidden}.nhl-pane-header{display:flex;height:36px;flex:none;align-items:center;gap:3px;border-bottom:1px solid var(--ui-stroke-secondary);padding:0 7px}.nhl-brand{min-width:0;flex:1;gap:6px}.nhl-pane .nhl-tabs-shell{padding:0 5px}.nhl-pane-body{padding:10px}.nhl-compact-team{display:flex;align-items:center;gap:9px}.nhl-pane-card{overflow:hidden;border:1px solid var(--ui-stroke-secondary);border-radius:7px;background:var(--ui-bg-secondary)}.nhl-pane-card .nhl-section-header{padding:9px 9px 0}.nhl-pane-card .nhl-schedule-row{padding:7px}.nhl-pane .nhl-schedule-row .nhl-date-box{display:none}.nhl-pane .nhl-schedule-row .nhl-team-mark{height:25px;width:25px}.nhl-compact-news{display:flex;flex-direction:column}.nhl-compact-news button{display:flex;gap:8px;border-top:1px solid var(--ui-stroke-secondary);padding:8px;text-align:left}.nhl-compact-news button:hover{background:var(--chrome-action-hover)}.nhl-compact-news img{height:42px;width:58px;flex:none;border-radius:4px;object-fit:cover}.nhl-compact-news strong{display:-webkit-box;overflow:hidden;font-size:10px;line-height:1.35;-webkit-box-orient:vertical;-webkit-line-clamp:2}.nhl-compact-news small{display:block;margin-top:3px;font-size:8px}.nhl-status-chip{display:inline-flex;height:100%;align-items:center;gap:4px;padding:0 6px;color:var(--ui-text-tertiary);font-size:10px}.nhl-status-chip:hover{background:var(--chrome-action-hover);color:var(--ui-text-primary)}.nhl-status-chip.is-live{color:var(--ui-accent)}
-.nhl-source-list{display:flex;flex-wrap:wrap;justify-content:flex-end;gap:5px;margin-left:auto}.nhl-source-toggle,.nhl-source-add{display:inline-flex;height:24px;align-items:center;gap:4px;border:1px solid var(--ui-stroke-secondary);border-radius:5px;padding:0 7px;color:var(--ui-text-quaternary);font-size:9px;transition:border-color .15s,background .15s,color .15s}.nhl-source-toggle:hover,.nhl-source-add:hover{border-color:var(--ui-accent);color:var(--ui-text-primary)}.nhl-source-toggle.is-active{border-color:color-mix(in srgb,var(--ui-accent) 55%,var(--ui-stroke-secondary));background:color-mix(in srgb,var(--ui-accent) 9%,transparent);color:var(--ui-text-secondary)}.nhl-source-toggle.is-failed{border-color:var(--ui-danger);color:var(--ui-danger)}.nhl-source-add{color:var(--ui-accent)}.nhl-source-form{display:flex;flex-direction:column;gap:12px}.nhl-source-form label{display:flex;flex-direction:column;gap:5px}.nhl-source-form label>span{font-size:10px;font-weight:650}.nhl-source-form>small{line-height:1.45}.nhl-source-feedback{margin:0;border:1px solid var(--ui-stroke-secondary);border-radius:6px;background:var(--ui-bg-secondary);padding:8px 9px;line-height:1.45}.nhl-source-feedback.is-error{border-color:color-mix(in srgb,var(--ui-danger) 55%,var(--ui-stroke-secondary));color:var(--ui-danger)}.nhl-source-feedback.is-success{border-color:color-mix(in srgb,var(--ui-accent) 55%,var(--ui-stroke-secondary));color:var(--ui-text-secondary)}.nhl-custom-source-list{display:flex;flex-direction:column;gap:5px;border-top:1px solid var(--ui-stroke-secondary);padding-top:12px}.nhl-custom-source-list>div{display:flex;align-items:center;gap:10px;border:1px solid var(--ui-stroke-secondary);border-radius:6px;padding:7px 8px}.nhl-custom-source-list>div>span{display:flex;min-width:0;flex:1;flex-direction:column}.nhl-custom-source-list small{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.nhl-story-placeholder.is-compact{height:42px;width:58px;min-width:58px;border-bottom:0;border-radius:4px}.nhl-compact-story-image{height:42px!important;width:58px!important;min-width:58px;object-fit:cover;border-radius:4px}.nhl-affiliate-toggle{display:flex;align-items:center;justify-content:space-between;gap:12px;border:1px solid var(--ui-stroke-secondary);border-radius:8px;background:color-mix(in srgb,var(--ui-accent) 5%,var(--ui-bg-primary));padding:8px 11px}.nhl-affiliate-toggle>span{display:flex;align-items:center;gap:9px}.nhl-affiliate-toggle>span>span{display:flex;flex-direction:column;gap:1px}.nhl-affiliate-toggle small{display:block}.nhl-ahl-ledger{display:flex;flex-direction:column;gap:9px;border-top:1px solid var(--ui-stroke-secondary);padding-top:14px}.nhl-ahl-ledger>header{display:flex;align-items:center;justify-content:space-between;gap:12px}.nhl-ahl-ledger>header>span{display:flex;align-items:center;gap:9px}.nhl-ahl-ledger>header>span>span{display:flex;flex-direction:column}.nhl-ahl-rows{display:flex;flex-direction:column;overflow:hidden;border:1px solid var(--ui-stroke-secondary);border-radius:8px}.nhl-ahl-rows article{display:grid;grid-template-columns:150px minmax(0,1fr);gap:12px;border-top:1px solid var(--ui-stroke-secondary);padding:8px 10px}.nhl-ahl-rows article:first-child{border-top:0}.nhl-ahl-rows article>span{display:flex;align-items:center;gap:7px}.nhl-ahl-rows article>span:last-child{min-width:0;flex-direction:column;align-items:flex-start;gap:2px}.nhl-ahl-rows article small{line-height:1.35}.nhl-trade-toolbar{display:flex;align-items:center;justify-content:space-between;gap:14px;border:1px solid var(--ui-stroke-secondary);border-radius:8px;background:var(--ui-bg-secondary);padding:10px 12px}.nhl-trade-toolbar>span{display:flex;min-width:250px;align-items:center;gap:9px}.nhl-trade-toolbar>span>span{display:flex;flex-direction:column;gap:1px}.nhl-trade-toolbar>span>svg{color:var(--ui-accent)}.nhl-trade-toolbar small{line-height:1.35}.nhl-trade-disclosure{margin:-6px 2px 0;color:var(--ui-text-quaternary);font-size:10px}.nhl-trade-list{display:flex;flex-direction:column;gap:12px}.nhl-trade-card{overflow:hidden;border:1px solid var(--ui-stroke-secondary);border-radius:9px;background:var(--ui-bg-secondary)}.nhl-trade-card>header{display:flex;flex-direction:column;gap:5px;border-bottom:1px solid var(--ui-stroke-secondary);padding:11px 13px}.nhl-trade-card>header>span{display:flex;align-items:center;gap:7px}.nhl-trade-card h3{font-size:14px;line-height:1.35}.nhl-trade-tree{display:flex;flex-direction:column;gap:10px;padding:12px 13px}.nhl-trade-route{display:grid;grid-template-columns:1fr auto 1fr;align-items:center;gap:12px}.nhl-trade-team{display:flex;align-items:center;gap:8px}.nhl-trade-team:last-child{justify-content:flex-end;text-align:right}.nhl-trade-packages{display:grid;grid-template-columns:1fr auto 1fr;align-items:stretch;gap:9px}.nhl-trade-packages>div{display:flex;min-width:0;flex-direction:column;gap:3px;border:1px solid var(--ui-stroke-secondary);border-radius:7px;background:var(--ui-bg-primary);padding:9px 10px}.nhl-trade-packages>div:last-child{text-align:right}.nhl-trade-packages>span{align-self:center;color:var(--ui-accent);font-size:16px}.nhl-trade-packages strong{font-size:11px;line-height:1.4}.nhl-pick-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:7px;border-top:1px solid var(--ui-stroke-secondary);padding-top:10px}.nhl-pick-grid h4,.nhl-lineage h4{grid-column:1/-1;color:var(--ui-text-secondary);font-size:10px;letter-spacing:.055em;text-transform:uppercase}.nhl-pick-node{display:flex;flex-direction:column;gap:5px;border-left:2px solid var(--ui-accent);border-radius:0 6px 6px 0;background:var(--ui-bg-primary);padding:8px 9px}.nhl-pick-node>span{display:flex;align-items:center;justify-content:space-between;gap:6px}.nhl-pick-node strong{font-size:11px}.nhl-pick-node small{line-height:1.35}.nhl-lineage{display:flex;flex-direction:column;gap:6px;border-top:1px solid var(--ui-stroke-secondary);padding-top:10px}.nhl-lineage>div{display:grid;grid-template-columns:22px 1fr;align-items:start;gap:7px}.nhl-lineage>div>span{display:flex;height:18px;width:18px;align-items:center;justify-content:center;border:1px solid var(--ui-stroke-secondary);border-radius:50%;color:var(--ui-accent);font-size:9px}.nhl-lineage p{margin:0;color:var(--ui-text-secondary);font-size:10px;line-height:1.5}.nhl-trade-card>footer{display:flex;align-items:center;gap:7px;border-top:1px solid var(--ui-stroke-secondary);padding:8px 12px}.nhl-trade-card>footer>small{margin-left:auto}.player-roster-hint{margin:0;border-left:2px solid var(--ui-accent);background:color-mix(in srgb,var(--ui-accent) 7%,transparent);padding:9px 11px;color:var(--ui-text-secondary);font-size:10px;line-height:1.45}
+.nhl-source-list{display:flex;flex-wrap:wrap;justify-content:flex-end;gap:5px;margin-left:auto}.nhl-source-toggle,.nhl-source-add{display:inline-flex;height:24px;align-items:center;gap:4px;border:1px solid var(--ui-stroke-secondary);border-radius:5px;padding:0 7px;color:var(--ui-text-quaternary);font-size:9px;transition:border-color .15s,background .15s,color .15s}.nhl-source-toggle:hover,.nhl-source-add:hover{border-color:var(--ui-accent);color:var(--ui-text-primary)}.nhl-source-toggle.is-active{border-color:color-mix(in srgb,var(--ui-accent) 55%,var(--ui-stroke-secondary));background:color-mix(in srgb,var(--ui-accent) 9%,transparent);color:var(--ui-text-secondary)}.nhl-source-toggle.is-failed{border-color:var(--ui-danger);color:var(--ui-danger)}.nhl-source-add{color:var(--ui-accent)}.nhl-source-form{display:flex;flex-direction:column;gap:12px}.nhl-source-form label{display:flex;flex-direction:column;gap:5px}.nhl-source-form label>span{font-size:10px;font-weight:650}.nhl-source-form>small{line-height:1.45}.nhl-source-feedback{margin:0;border:1px solid var(--ui-stroke-secondary);border-radius:6px;background:var(--ui-bg-secondary);padding:8px 9px;line-height:1.45}.nhl-source-feedback.is-error{border-color:color-mix(in srgb,var(--ui-danger) 55%,var(--ui-stroke-secondary));color:var(--ui-danger)}.nhl-source-feedback.is-success{border-color:color-mix(in srgb,var(--ui-accent) 55%,var(--ui-stroke-secondary));color:var(--ui-text-secondary)}.nhl-custom-source-list{display:flex;flex-direction:column;gap:5px;border-top:1px solid var(--ui-stroke-secondary);padding-top:12px}.nhl-custom-source-list>div{display:flex;align-items:center;gap:10px;border:1px solid var(--ui-stroke-secondary);border-radius:6px;padding:7px 8px}.nhl-custom-source-list>div>span{display:flex;min-width:0;flex:1;flex-direction:column}.nhl-custom-source-list small{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.nhl-story-placeholder.is-compact{height:42px;width:58px;min-width:58px;border-bottom:0;border-radius:4px}.nhl-compact-story-image{height:42px!important;width:58px!important;min-width:58px;object-fit:cover;border-radius:4px}.nhl-affiliate-toggle{display:flex;align-items:center;justify-content:space-between;gap:12px;border:1px solid var(--ui-stroke-secondary);border-radius:8px;background:color-mix(in srgb,var(--ui-accent) 5%,var(--ui-bg-primary));padding:8px 11px}.nhl-affiliate-toggle>span{display:flex;align-items:center;gap:9px}.nhl-affiliate-toggle>span>span{display:flex;flex-direction:column;gap:1px}.nhl-affiliate-toggle small{display:block}.nhl-ahl-ledger{display:flex;flex-direction:column;gap:9px;border-top:1px solid var(--ui-stroke-secondary);padding-top:14px}.nhl-ahl-ledger>header{display:flex;align-items:center;justify-content:space-between;gap:12px}.nhl-ahl-ledger>header>span{display:flex;align-items:center;gap:9px}.nhl-ahl-ledger>header>span>span{display:flex;flex-direction:column}.nhl-ahl-rows{display:flex;flex-direction:column;overflow:hidden;border:1px solid var(--ui-stroke-secondary);border-radius:8px}.nhl-ahl-rows article{display:grid;grid-template-columns:150px minmax(0,1fr);gap:12px;border-top:1px solid var(--ui-stroke-secondary);padding:8px 10px}.nhl-ahl-rows article:first-child{border-top:0}.nhl-ahl-rows article>span{display:flex;align-items:center;gap:7px}.nhl-ahl-rows article>span:last-child{min-width:0;flex-direction:column;align-items:flex-start;gap:2px}.nhl-ahl-rows article small{line-height:1.35}.nhl-trade-toolbar{display:flex;align-items:center;justify-content:space-between;gap:14px;border:1px solid var(--ui-stroke-secondary);border-radius:8px;background:var(--ui-bg-secondary);padding:10px 12px}.nhl-trade-toolbar>span{display:flex;min-width:250px;align-items:center;gap:9px}.nhl-trade-toolbar>span>span{display:flex;flex-direction:column;gap:1px}.nhl-trade-toolbar>span>svg{color:var(--ui-accent)}.nhl-trade-toolbar small{line-height:1.35}.trade-range-picker{display:flex;min-width:0;flex-direction:column;gap:5px}.trade-range-picker>strong{color:var(--ui-text-tertiary);font-size:9px;text-transform:uppercase;letter-spacing:.08em}.nhl-trade-disclosure{margin:-6px 2px 0;color:var(--ui-text-quaternary);font-size:10px}.nhl-trade-list{display:flex;flex-direction:column;gap:12px}.nhl-trade-card{overflow:hidden;border:1px solid var(--ui-stroke-secondary);border-radius:9px;background:var(--ui-bg-secondary)}.nhl-trade-card>header{display:flex;flex-direction:column;gap:5px;border-bottom:1px solid var(--ui-stroke-secondary);padding:11px 13px}.nhl-trade-card>header>span{display:flex;align-items:center;gap:7px}.nhl-trade-card h3{font-size:14px;line-height:1.35}.nhl-trade-tree{display:flex;flex-direction:column;gap:10px;padding:12px 13px}.nhl-trade-route{display:grid;grid-template-columns:1fr auto 1fr;align-items:center;gap:12px}.nhl-trade-team{display:flex;align-items:center;gap:8px}.nhl-trade-team:last-child{justify-content:flex-end;text-align:right}.nhl-trade-packages{display:grid;grid-template-columns:1fr auto 1fr;align-items:stretch;gap:9px}.nhl-trade-packages>div{display:flex;min-width:0;flex-direction:column;gap:3px;border:1px solid var(--ui-stroke-secondary);border-radius:7px;background:var(--ui-bg-primary);padding:9px 10px}.nhl-trade-packages>div:last-child{text-align:right}.nhl-trade-packages>span{align-self:center;color:var(--ui-accent);font-size:16px}.nhl-trade-packages strong{font-size:11px;line-height:1.4}.nhl-pick-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:7px;border-top:1px solid var(--ui-stroke-secondary);padding-top:10px}.nhl-pick-grid h4,.nhl-lineage h4{grid-column:1/-1;color:var(--ui-text-secondary);font-size:10px;letter-spacing:.055em;text-transform:uppercase}.nhl-pick-node{display:flex;flex-direction:column;gap:5px;border-left:2px solid var(--ui-accent);border-radius:0 6px 6px 0;background:var(--ui-bg-primary);padding:8px 9px}.nhl-pick-node>span{display:flex;align-items:center;justify-content:space-between;gap:6px}.nhl-pick-node strong{font-size:11px}.nhl-pick-node small{line-height:1.35}.nhl-lineage{display:flex;flex-direction:column;gap:6px;border-top:1px solid var(--ui-stroke-secondary);padding-top:10px}.nhl-lineage>div{display:grid;grid-template-columns:22px 1fr;align-items:start;gap:7px}.nhl-lineage>div>span{display:flex;height:18px;width:18px;align-items:center;justify-content:center;border:1px solid var(--ui-stroke-secondary);border-radius:50%;color:var(--ui-accent);font-size:9px}.nhl-lineage p{margin:0;color:var(--ui-text-secondary);font-size:10px;line-height:1.5}.nhl-trade-card>footer{display:flex;align-items:center;gap:7px;border-top:1px solid var(--ui-stroke-secondary);padding:8px 12px}.nhl-trade-card>footer>small{margin-left:auto}.player-roster-hint{margin:0;border-left:2px solid var(--ui-accent);background:color-mix(in srgb,var(--ui-accent) 7%,transparent);padding:9px 11px;color:var(--ui-text-secondary);font-size:10px;line-height:1.45}
 .sport-player-button{width:100%;color:inherit;font:inherit;text-align:left;cursor:pointer;transition:border-color .15s ease,background .15s ease,transform .15s ease}
 .sport-player-button:hover{border-color:color-mix(in srgb,var(--ui-accent) 55%,var(--ui-stroke-secondary));background:color-mix(in srgb,var(--ui-accent) 10%,var(--ui-bg-secondary));transform:translateY(-1px)}
 .sport-player-button:focus-visible{outline:2px solid var(--ui-accent);outline-offset:2px}
@@ -2925,18 +3162,22 @@ function setGenericTradeRange(leagueId, tradeRange) {
   updateLeaguePreferences(leagueId, { tradeRange })
 }
 
-function SportSwitcher({ compact = false }) {
+function SportSwitcher({ compact = false, onOpenMySports, onOpenPlayerSearch }) {
   const prefs = useSportPreferences()
   return jsx('nav', {
     'aria-label': 'Sports',
     className: cn('sport-switcher', compact && 'is-compact'),
-    children: SPORT_OPTIONS.map(sport => jsxs('button', {
-      'aria-current': prefs.activeSport === sport.id ? 'page' : undefined,
-      className: cn('sport-switch', prefs.activeSport === sport.id && 'is-active'),
-      onClick: () => setActiveSport(sport.id),
-      type: 'button',
-      children: [jsx('span', { 'aria-hidden': true, children: sport.emoji }), jsx('strong', { children: sport.label })]
-    }, sport.id))
+    children: [
+      ...SPORT_OPTIONS.map(sport => jsxs('button', {
+        'aria-current': prefs.activeSport === sport.id ? 'page' : undefined,
+        className: cn('sport-switch', prefs.activeSport === sport.id && 'is-active'),
+        onClick: () => setActiveSport(sport.id),
+        type: 'button',
+        children: [jsx('span', { 'aria-hidden': true, children: sport.emoji }), jsx('strong', { children: sport.label })]
+      }, sport.id)),
+      jsx(IconButton, { label: 'Search players', onClick: onOpenPlayerSearch, children: jsx(Search, { className: 'size-3.5' }) }),
+      jsx(IconButton, { label: 'My Sports across leagues', onClick: onOpenMySports, children: jsx(Bookmark, { className: 'size-3.5' }) })
+    ]
   })
 }
 
@@ -2970,6 +3211,7 @@ function useGenericSchedule(league, teamId) {
     queryKey: [ID, 'team-schedule', league.id, teamId],
     queryFn: async () => adapter.normalizeSchedule(await fetchEspn(adapter.scheduleUrl(teamId))),
     staleTime: 2 * 60 * 1000,
+    gcTime: 30 * 60 * 1000,
     refetchOnWindowFocus: 'always',
     refetchOnReconnect: 'always',
     retry: 2
@@ -3420,13 +3662,119 @@ function bareTradeAssetIdentity(value) {
     .trim()
 }
 
+function uniqueOfficialNhlPlayerSearch(rows, name) {
+  const wanted = exactTradeIdentityName(name)
+  const surnameOnly = !wanted.includes(' ')
+  const matches = new Map((Array.isArray(rows) ? rows : []).flatMap(row => {
+    const id = String(row?.playerId || '').trim()
+    const officialName = exactTradeIdentityName(row?.name)
+    const surname = officialName.split(' ').at(-1) || ''
+    return id && (officialName === wanted || (surnameOnly && surname === wanted)) ? [[id, row]] : []
+  }))
+  if (matches.size !== 1) return null
+  const [id, row] = matches.entries().next().value
+  return { kind: 'nhl', id, name: String(row.name).trim(), position: String(row.positionCode || '').trim(), confidence: 'Exact official NHL player search identity' }
+}
+
+function officialTradeSlugNameForSurname(story, surname) {
+  const wanted = exactTradeIdentityName(surname)
+  for (const value of [story?.slug, storyUrl(story), story?.sourceUrl, story?.url]) {
+    const slug = String(value || '').split('/').filter(Boolean).at(-1)?.toLowerCase() || ''
+    const subject = slug.match(/^([a-z]+(?:-[a-z]+){1,3})-traded(?:-|$)/)?.[1]
+    if (!subject) continue
+    const words = subject.split('-')
+    if (exactTradeIdentityName(words.at(-1)) === wanted) return words.map(word => word.charAt(0).toUpperCase() + word.slice(1)).join(' ')
+  }
+  const embeddedSubjects = [...JSON.stringify(story || {}).toLowerCase().matchAll(/([a-z]+(?:-[a-z]+){1,3})-traded(?:-|$)/g)].map(match => match[1])
+  const matching = [...new Set(embeddedSubjects.filter(subject => exactTradeIdentityName(subject.split('-').at(-1)) === wanted))]
+  if (matching.length === 1) return matching[0].split('-').map(word => word.charAt(0).toUpperCase() + word.slice(1)).join(' ')
+  return ''
+}
+
+function officialTradeArticleNameForSurname(story, detail, surname) {
+  const wanted = exactTradeIdentityName(surname)
+  const escaped = String(surname || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  if (!wanted || !escaped) return ''
+  const text = tradeArticleText(story, detail)
+  const subjectPattern = /(?:^|[\n.!?]\s+)(?:(?:forwards?|defen[cs]em(?:a|e)n|goalies?|goaltenders?)\s+)?([A-ZÀ-ÖØ-Þ][\p{L}.'’:-]+(?:\s+[A-ZÀ-ÖØ-Þ][\p{L}.'’:-]+){1,3})\s+(?:was|were)\s+traded\b/gu
+  const subjectNames = [...text.matchAll(subjectPattern)].map(match => match[1].trim())
+    .filter(name => exactTradeIdentityName(name).split(' ').at(-1) === wanted)
+  const uniqueSubjects = [...new Map(subjectNames.map(name => [exactTradeIdentityName(name), name])).values()]
+  if (uniqueSubjects.length === 1) return uniqueSubjects[0]
+  const returnPattern = new RegExp(`\\bfor\\s+(?:(?:forwards?|defen[cs]em(?:a|e)n|goalies?|goaltenders?)\\s+)?([A-ZÀ-ÖØ-Þ][\\p{L}.'’:-]+\\s+${escaped})\\b`, 'gu')
+  const returnNames = [...text.matchAll(returnPattern)].map(match => match[1].trim())
+  const uniqueReturns = [...new Map(returnNames.map(name => [exactTradeIdentityName(name), name])).values()]
+  if (uniqueReturns.length === 1) return uniqueReturns[0]
+  const pattern = new RegExp(`\\b([A-ZÀ-ÖØ-Þ][\\p{L}.'’:-]+\\s+${escaped})\\b`, 'gu')
+  const names = [...text.matchAll(pattern)].map(match => match[1].trim())
+    .filter(name => exactTradeIdentityName(name).split(' ').at(-1) === wanted)
+  const unique = [...new Map(names.map(name => [exactTradeIdentityName(name), name])).values()]
+  return unique.length === 1 ? unique[0] : ''
+}
+
+async function enrichNhlTradeStories(stories) {
+  const items = Array.isArray(stories) ? stories : []
+  const candidatesForStory = story => {
+    const participantNames = nhlTradeParticipants(story, null).filter(participant => !participant.id && participant.name).map(participant => participant.name)
+    const packages = tradePackages(story, null)
+    const surnameNames = [packages.moved, packages.received].flatMap(tradeAssetChunks).map(bareTradeAssetIdentity)
+      .filter(name => /^\p{Lu}[\p{L}.'’:-]+$/u.test(name) && !NON_PLAYER_ASSET.test(name) && !NHL_TRADE_TEAM_WORDS.has(exactTradeIdentityName(name)))
+      .map(name => officialTradeSlugNameForSurname(story, name) || name)
+    return [...new Map([...participantNames, ...surnameNames].map(name => [exactTradeIdentityName(name), name])).entries()]
+  }
+  const candidates = [...new Map(items.flatMap(candidatesForStory)).entries()]
+  const results = await settleWithConcurrency(candidates, 4, async ([key, name]) => {
+    const rows = await fetchJson(`https://search.d3.nhle.com/api/v1/search/player?culture=en-us&limit=50&q=${encodeURIComponent(name)}`)
+    return [key, uniqueOfficialNhlPlayerSearch(rows, name)]
+  })
+  const resolved = new Map(results.flatMap(result => result.status === 'fulfilled' && result.value?.[1] ? [result.value] : []))
+  const detailCandidates = []
+  const seenDetailCandidates = new Set()
+  for (const story of items) {
+    for (const [key, name] of candidatesForStory(story)) {
+      const slugName = officialTradeSlugNameForSurname(story, name)
+      if (!story?.selfUrl && !slugName) continue
+      const sourceKey = story.selfUrl || story.slug || story._entityId || story.url
+      const detailKey = `${key}|${sourceKey}`
+      if (!key.includes(' ') && !resolved.has(key) && !seenDetailCandidates.has(detailKey)) {
+        seenDetailCandidates.add(detailKey)
+        detailCandidates.push([detailKey, { key, story, name, slugName }])
+      }
+    }
+  }
+  const detailResults = await settleWithConcurrency(detailCandidates, 3, async ([detailKey, candidate]) => {
+    let fullName = candidate.slugName
+    if (!fullName && candidate.story.selfUrl) {
+      const detail = await fetchJson(candidate.story.selfUrl)
+      fullName = officialTradeArticleNameForSurname(candidate.story, detail, candidate.name)
+    }
+    if (!fullName) return [detailKey, null]
+    const rows = await fetchJson(`https://search.d3.nhle.com/api/v1/search/player?culture=en-us&limit=50&q=${encodeURIComponent(fullName)}`)
+    return [detailKey, uniqueOfficialNhlPlayerSearch(rows, fullName)]
+  })
+  const detailResolved = new Map(detailResults.flatMap(result => result.status === 'fulfilled' && result.value?.[1] ? [result.value] : []))
+  return items.map(story => ({
+    ...story,
+    resolvedTradeParticipants: candidatesForStory(story).flatMap(([key]) => {
+      const match = resolved.get(key) || detailResolved.get(`${key}|${story.selfUrl || story.slug || story._entityId || story.url}`)
+      return match ? [match] : []
+    })
+  }))
+}
+
 function nhlTradeParticipants(story, detail) {
   const packages = tradePackages(story, detail)
-  const sourceTags = [...new Map((story?.tags || []).flatMap(tag => {
-    const id = String(tag?.extraData?.playerId || tag?.slug?.match(/^playerid-(\d+)$/)?.[1] || '')
-    const name = tag?.title || ''
-    if (!id || !name) return []
-    return [[id, { id, name }]]
+  const sourceTags = [...new Map([
+    ...(story?.tags || []).flatMap(tag => {
+      const id = String(tag?.extraData?.playerId || tag?.slug?.match(/^playerid-(\d+)$/)?.[1] || '')
+      const name = tag?.title || ''
+      return id && name ? [{ id, name }] : []
+    }),
+    ...(story?.resolvedTradeParticipants || [])
+  ].flatMap(tag => {
+    const id = String(tag?.id || '')
+    const name = tag?.name || ''
+    return id && name ? [[id, { id, name, position: tag.position || '', confidence: tag.confidence || 'Official NHL player tag' }]] : []
   })).values()]
   const tagged = []
   const bindPackage = (value, role) => {
@@ -3443,7 +3791,7 @@ function nhlTradeParticipants(story, detail) {
           if (surnameIds.size === 1) match = surnameMatches[0]
         }
       }
-      if (match && !tagged.some(participant => participant.id === match.id)) tagged.push({ kind: 'nhl', id: match.id, name: match.name, role, confidence: 'Official NHL player tag' })
+      if (match && !tagged.some(participant => participant.id === match.id)) tagged.push({ kind: 'nhl', id: match.id, name: match.name, position: match.position || '', role, confidence: match.confidence || 'Official NHL player tag' })
     }
   }
   bindPackage(packages.moved, 'Listed in the sending package')
@@ -3456,7 +3804,7 @@ function nhlTradeParticipants(story, detail) {
   return [...new Map([...tagged, ...fallback].map(participant => [participant.id || exactTradeIdentityName(participant.name), participant])).values()]
 }
 
-const TRADE_POSITION_PREFIX = /^(?:(?:INF\/OF|OF\/INF|G-F|F-G|F-C|C-F|QB|RB|FB|WR|TE|OT|OG|OL|C|DE|DT|DL|LB|CB|DB|S|K|PK|P|LS|G|F|SP|RP|RHP|LHP|INF|UTL|THP|1B|2B|3B|SS|LF|CF|RF|OF|DH|GK|D|M|FW|LW|RW|forwards?|defen[cs]em(?:a|e)n|goalies|goalie|goaltenders?|right\s+wings?|left\s+wings?|centers?|prospects?)\s+)+/i
+const TRADE_POSITION_PREFIX = /^(?:(?:INF\/OF|OF\/INF|G-F|F-G|F-C|C-F|restricted\s+free\s+agent|unrestricted\s+free\s+agent|free\s+agent|QB|RB|FB|WR|TE|OT|OG|OL|C|DE|DT|DL|LB|CB|DB|S|K|PK|P|LS|G|F|SP|RP|RHP|LHP|INF|UTL|THP|1B|2B|3B|SS|LF|CF|RF|OF|DH|GK|D|M|FW|LW|RW|forwards?|defen[cs]em(?:a|e)n|goalies|goalie|goaltenders?|right\s+wings?|left\s+wings?|centers?|prospects?)\s+)+/i
 const NON_PLAYER_ASSET = /\b(?:draft|rounder|pick|selection|cash|consideration|future|rights?|slot|allocation|money|international|player to be named|ptbnl|exception|waiver|conditional|undisclosed|fee|salary|contract|retained|retention|prospects?)\b/i
 const NHL_TRADE_TEAM_WORDS = new Set(TEAMS.flatMap(team => [team.abbr, ...team.name.split(/\s+/)]).map(exactTradeIdentityName).filter(Boolean))
 const NHL_TRADE_TEAM_NAMES = new Set(TEAMS.map(team => canonicalTradeName(team.name)).filter(Boolean))
@@ -3517,7 +3865,7 @@ function tradeAssetPlayerNames(value) {
     const remainder = chunk.slice(match[0].length).trim()
     if (/^(?:had|has|is|was|said|recorded|recording|scored)\b/i.test(remainder)) continue
     if (/\b(?:had|has|is|was|said|recorded|recording|scored|with)\b/i.test(name)) continue
-    if (exactTradeIdentityName(name).split(' ').length >= 2) names.push(name)
+    if (exactTradeIdentityName(name).split(' ').length >= 2 && !isNhlTradeTeamName(name)) names.push(name)
   }
   return [...new Set(names)]
 }
@@ -3584,6 +3932,11 @@ function tradeAssetTokens(value, participants = [], identityUnavailableNames = [
     }
     return { key: `${classification.type}-${index}-${chunk}`, raw: chunk, ...classification }
   })
+}
+
+function tradeAssetDisplayText(token) {
+  const participantName = token?.type === 'player' ? String(token.participant?.name || '').trim() : ''
+  return participantName || String(token?.raw || '').trim()
 }
 
 // TRANSACTION GRAPH DATA START
@@ -3688,7 +4041,28 @@ function transactionGraphParticipantForChunk(chunk, participants) {
   const ids = new Set(matches.map(participant => transactionGraphText(participant?.id || participant?.sourceId)).filter(Boolean))
   if (ids.size === 1) return matches.find(participant => ids.has(transactionGraphText(participant?.id || participant?.sourceId)))
   const names = new Set(matches.map(participant => exactTradeIdentityName(participant?.name)).filter(Boolean))
-  return ids.size === 0 && names.size === 1 ? matches[0] : null
+  if (ids.size === 0 && names.size === 1) return matches[0]
+  const identityWords = identity.split(' ').filter(Boolean)
+  if (identityWords.length !== 1) return null
+  const surnameMatches = participants.filter(participant => {
+    const sourceId = transactionGraphText(participant?.id || participant?.sourceId)
+    const nameWords = exactTradeIdentityName(participant?.name).split(' ').filter(Boolean)
+    if (/^(?:jr|sr|ii|iii|iv)$/.test(nameWords.at(-1) || '')) nameWords.pop()
+    return participant?.kind === 'nhl' && sourceId && nameWords.at(-1) === identityWords[0]
+  })
+  const surnameIds = new Set(surnameMatches.map(participant => transactionGraphText(participant?.id || participant?.sourceId)))
+  return surnameIds.size === 1 ? surnameMatches.find(participant => surnameIds.has(transactionGraphText(participant?.id || participant?.sourceId))) : null
+}
+
+function transactionGraphSupportedAsset(raw, classification, participant) {
+  if (participant || classification?.type !== 'unresolved') return true
+  const value = transactionGraphText(raw)
+  if (!value || /\n/.test(value) || /^\d/.test(value)) return false
+  if (/^(?:it|forwards?|defen[cs]emen|players?|assets?)$/i.test(value)) return false
+  if (/\b(?:was|were|has|had|against)\b/i.test(value)) return false
+  if (/\btrade[sd]?\b/i.test(value) && value.split(/\s+/).length > 2) return false
+  if (/^the\s+.+\s+in\s+20\d{2}$/i.test(value)) return false
+  return true
 }
 
 function transactionGraphEdge(kind, from, to, transactionId) {
@@ -3698,6 +4072,8 @@ function transactionGraphEdge(kind, from, to, transactionId) {
 
 function transactionGraphFromMovements(leagueId, items) {
   if (typeof leagueId !== 'string' || !Array.isArray(items)) return emptyTransactionGraph()
+  const archiveParticipants = items.flatMap(item => Array.isArray(item?.participants) ? item.participants : [])
+    .filter(participant => transactionGraphText(participant?.id || participant?.sourceId))
   const nodeMap = new Map()
   const edgeMap = new Map()
   const transactionMap = new Map()
@@ -3732,7 +4108,8 @@ function transactionGraphFromMovements(leagueId, items) {
     const counterpart = transactionGraphTeam(leagueId, item.counterparties?.[0])
     const from = transactionGraphTeam(leagueId, item.from) || counterpart
     const to = transactionGraphTeam(leagueId, item.to) || selected
-    const participants = Array.isArray(item.participants) ? item.participants : []
+    const localParticipants = Array.isArray(item.participants) ? item.participants : []
+    const participants = [...new Map([...localParticipants, ...archiveParticipants].map(participant => [transactionGraphText(participant?.id || participant?.sourceId) || `${participant?.kind || 'source'}:${exactTradeIdentityName(participant?.name)}`, participant])).values()]
     const packages = item.kind === 'transfer'
       ? [{ side: 'transfer', value: item.athlete || item.description, sender: from, receiver: to }]
       : [
@@ -3746,6 +4123,7 @@ function transactionGraphFromMovements(leagueId, items) {
         const participant = transactionGraphParticipantForChunk(raw, participants)
         const player = transactionGraphPlayer(leagueId, participant)
         const classification = player ? { type: 'player', label: 'Player' } : participant ? { type: 'player-unresolved', label: 'Player — identity unresolved' } : classifyTradeAsset(raw)
+        if (!transactionGraphSupportedAsset(raw, classification, participant)) continue
         const routeIdentity = `${pkg.sender?.id || 'sender-unresolved'}|${pkg.receiver?.id || 'receiver-unresolved'}|${exactTradeIdentityName(raw)}`
         const occurrence = routeOccurrences.get(routeIdentity) || 0
         routeOccurrences.set(routeIdentity, occurrence + 1)
@@ -3901,9 +4279,16 @@ function normalizeNhlGraphMovements(abbr, stories) {
 // TRANSACTION GRAPH UI HELPERS START
 function transactionGraphView(value, leagueId, teamNodeId = '') {
   const graph = normalizeStoredTransactionGraph(value)
+  const canonicalTeamId = teamNodeId.startsWith('team:') ? teamNodeId.slice('team:'.length) : ''
+  const teamAbbr = canonicalTeamId.startsWith(`${leagueId}:`) ? canonicalTeamId.slice(leagueId.length + 1) : ''
+  const equivalentTeamNodeIds = new Set(graph.nodes
+    .filter(node => node.kind === 'team' && node.leagueId === leagueId)
+    .filter(node => node.id === teamNodeId || node.canonicalTeamId === canonicalTeamId || (teamAbbr && node.abbr === teamAbbr))
+    .map(node => node.id))
+  if (teamNodeId) equivalentTeamNodeIds.add(teamNodeId)
   const transactions = graph.transactions
     .filter(transaction => transaction.leagueId === leagueId)
-    .filter(transaction => !teamNodeId || graph.edges.some(edge => edge.transactionId === transaction.id && (edge.from === teamNodeId || edge.to === teamNodeId)))
+    .filter(transaction => !teamNodeId || graph.edges.some(edge => edge.transactionId === transaction.id && (equivalentTeamNodeIds.has(edge.from) || equivalentTeamNodeIds.has(edge.to))))
     .sort((a, b) => Date.parse(b.date || 0) - Date.parse(a.date || 0) || a.id.localeCompare(b.id))
   const transactionIds = new Set(transactions.map(transaction => transaction.id))
   const edges = graph.edges.filter(edge => transactionIds.has(edge.transactionId))
@@ -3923,6 +4308,9 @@ function transactionGraphAnalytics(value) {
     players: graph.nodes.filter(node => node.kind === 'player').length,
     assets: assets.length,
     picks: assets.filter(asset => ['pick', 'conditional-pick'].includes(asset.assetType)).length,
+    unresolvedPlayers: assets.filter(asset => asset.assetType === 'player-unresolved').length,
+    unclassified: assets.filter(asset => asset.assetType === 'unresolved').length,
+    unavailable: assets.filter(asset => asset.assetType === 'unavailable').length,
     unresolved: assets.filter(asset => ['unresolved', 'player-unresolved', 'unavailable'].includes(asset.assetType)).length,
     newestDate: transactions[0]?.date || '',
     oldestDate: transactions.at(-1)?.date || ''
@@ -4064,10 +4452,10 @@ function TransactionGraphDialog({ leagueId, open, onOpenChange, teamId }) {
   }
   const sourceUrl = selectedTransaction ? safePublicGraphSourceUrl(selectedTransaction.sourceUrl) : ''
   return jsx(Dialog, { open, onOpenChange, children: jsx(DialogContent, { className: selectedPlayer ? 'player-profile-dialog max-w-6xl p-0' : 'transaction-graph-dialog max-w-7xl p-0', children: selectedPlayer ? jsx(PlayerProfileContent, { selection: selectedPlayer, onClose: closePlayer, closeLabel: 'Back to transaction graph' }) : jsxs('div', { className: 'transaction-graph-shell', children: [
-      jsx(DialogHeader, { className: 'transaction-graph-header', children: jsxs('div', { children: [jsx(DialogTitle, { children: 'Transaction graph' }), jsx(DialogDescription, { children: `A durable, source-backed relationship map of transactions, teams, players, picks, and unresolved assets encountered in SportTracker.${leagueId === 'nhl' ? ' Affiliate AHL roster movements remain in their separate ledger.' : ''}` })] }) }),
+      jsx(DialogHeader, { className: 'transaction-graph-header', children: jsxs('div', { children: [jsx(DialogTitle, { children: 'Transaction graph' }), jsx(DialogDescription, { children: `A durable, source-backed relationship map. Unverified players lack one safe stable identity; unclassified assets preserve concise source wording that cannot be typed without guessing; unavailable returns were not stated by the publisher.${leagueId === 'nhl' ? ' Affiliate AHL roster movements remain in their separate ledger.' : ''}` })] }) }),
       jsxs('div', { className: 'transaction-graph-toolbar', children: [
         jsxs('div', { 'aria-label': 'Graph scope', className: 'transaction-graph-scope', role: 'group', children: [jsx('button', { 'aria-pressed': scope === 'team', className: cn(scope === 'team' && 'is-active'), disabled: !teamNodeId, onClick: () => setScope('team'), type: 'button', children: 'TEAM SCOPE' }), jsx('button', { 'aria-pressed': scope === 'league', className: cn(scope === 'league' && 'is-active'), onClick: () => setScope('league'), type: 'button', children: 'LEAGUE SCOPE' })] }),
-        jsxs('div', { className: 'transaction-graph-metrics', children: [jsx(GraphMetric, { label: 'Transactions', value: analytics.transactions }), jsx(GraphMetric, { label: 'Teams', value: analytics.teams }), jsx(GraphMetric, { label: 'Assets', value: analytics.assets }), jsx(GraphMetric, { label: 'Players', value: analytics.players }), jsx(GraphMetric, { label: 'Picks', value: analytics.picks }), jsx(GraphMetric, { label: 'Unresolved', value: analytics.unresolved })] })
+        jsxs('div', { className: 'transaction-graph-metrics', children: [jsx(GraphMetric, { label: 'Transactions', value: analytics.transactions }), jsx(GraphMetric, { label: 'Teams', value: analytics.teams }), jsx(GraphMetric, { label: 'Assets', value: analytics.assets }), jsx(GraphMetric, { label: 'Players', value: analytics.players }), jsx(GraphMetric, { label: 'Picks', value: analytics.picks }), jsx(GraphMetric, { label: 'Unverified players', value: analytics.unresolvedPlayers }), jsx(GraphMetric, { label: 'Unclassified', value: analytics.unclassified }), jsx(GraphMetric, { label: 'Return unavailable', value: analytics.unavailable })] })
       ] }),
       !timeline.length ? jsx('div', { className: 'transaction-graph-empty', children: jsx(EmptyMessage, { icon: GitFork, title: 'No graph records in this scope yet', detail: 'Open a completed Trades or Transfers view while online. Successful source records are normalized and retained locally for this graph.' }) }) : jsxs('div', { className: 'transaction-graph-body', children: [
         jsxs('aside', { className: 'transaction-graph-timeline', children: [jsx('h3', { children: 'Transaction timeline' }), jsx('ol', { role: 'list', children: timeline.slice(0, visibleTimelineCount).map(transaction => jsx('li', { role: 'listitem', children: jsxs('button', { 'aria-label': `Inspect graph transaction: ${transaction.description || 'Transaction'}`, 'aria-pressed': transaction.id === selectedTransaction?.id, className: cn(transaction.id === selectedTransaction?.id && 'is-active'), onClick: () => setSelectedId(transaction.id), type: 'button', children: [jsx('small', { children: formatDate(transaction.date, { year: 'numeric', month: 'short', day: 'numeric' }) }), jsx('strong', { children: transaction.description || 'Completed transaction' }), jsx('span', { children: String(transaction.movementType || 'transaction').toUpperCase() })] }) }, transaction.id)) }), visibleTimelineCount < timeline.length ? jsx(Button, { onClick: () => setVisibleTimelineCount(count => count + GRAPH_TIMELINE_PAGE_SIZE), size: 'sm', variant: 'outline', children: `Load ${Math.min(GRAPH_TIMELINE_PAGE_SIZE, timeline.length - visibleTimelineCount)} more transactions` }) : null] }),
@@ -4089,7 +4477,7 @@ function TradeAssetButtons({ value, direction, identityUnavailableNames, partici
     className: cn('trade-entity-button', `is-${token.type}`),
     onClick: () => token.type === 'player' ? onPlayer?.(token.participant) : onInspect?.({ kind: 'asset', label: token.raw, raw: token.raw, type: token.label, direction, note: token.type === 'unresolved' ? 'The source wording does not safely identify a player, pick, fee, or other known asset type. SportTracker keeps it unresolved rather than guessing.' : 'This classification is derived only from the exact source wording shown above.' }),
     type: 'button',
-    children: [jsx('small', { children: token.label }), jsx('strong', { children: token.raw })]
+    children: [jsx('small', { children: token.label }), jsx('strong', { children: tradeAssetDisplayText(token) })]
   }, token.key)) })
 }
 
@@ -4680,7 +5068,7 @@ function GenericTrades({ league, team, news, query, rangeId }) {
   }, [league.id, team.id, rangeId, query.data, query.isSuccess, news])
   const visibleItems = items.slice(0, visibleCount)
   return jsxs('div', { className: 'space-y-3', children: [
-    jsxs('section', { className: 'sport-trade-toolbar', children: [jsxs('span', { children: [jsx(GitFork, { className: 'size-4' }), jsxs('span', { children: [jsx('strong', { children: transferLabel(league) }), jsx('small', { children: `${team.name} only · completed movements, not rumors or routine roster transactions` })] })] }), jsx(SegmentedControl, { onChange: range => setGenericTradeRange(league.id, range), options: TRADE_RANGES, value: rangeId }), jsx(Button, { onClick: openGraph, size: 'sm', variant: 'outline', children: 'Open transaction graph' })] }),
+    jsxs('section', { className: 'sport-trade-toolbar', children: [jsxs('span', { children: [jsx(GitFork, { className: 'size-4' }), jsxs('span', { children: [jsx('strong', { children: transferLabel(league) }), jsx('small', { children: `${team.name} only · completed movements, not rumors or routine roster transactions` })] })] }), jsxs('div', { className: 'trade-range-picker', children: [jsx('strong', { children: 'Timeline range' }), jsx(SegmentedControl, { onChange: range => setGenericTradeRange(league.id, range), options: TRADE_RANGES, value: rangeId })] }), jsx(Button, { onClick: openGraph, size: 'sm', variant: 'outline', children: 'Open transaction graph' })] }),
     jsx('p', { className: 'sport-trade-disclosure', children: league.id === 'mls'
       ? 'MLS uses completed transfer-ledger records plus strict team-editorial confirmations when the current ledger is delayed. Loans and undisclosed fees remain labeled as supplied.'
       : league.id === 'mlb'
@@ -4876,6 +5264,10 @@ function GenericNews({ news, team }) {
   return jsx('div', { className: 'sport-news-grid', children: articles.map(article => jsxs('article', {
     className: 'sport-story',
     children: [
+      jsxs('div', { className: 'sport-story-actions', children: [
+        jsx(IconButton, { label: 'Copy story link', onClick: () => copyLink(article.links?.web?.href, 'Story link'), children: jsx(Copy, { className: 'size-3.5' }) }),
+        jsx(IconButton, { label: 'Open story', onClick: () => openExternal(article.links?.web?.href), children: jsx(ArrowUpRight, { className: 'size-3.5' }) })
+      ] }),
       article.images?.[0]?.url ? jsx('img', { alt: '', loading: 'lazy', src: article.images[0].url }) : jsx('div', { className: 'sport-story-placeholder', children: jsx(FileText, { className: 'size-5' }) }),
       jsxs('div', { children: [jsxs('span', { className: 'sport-story-meta', children: [jsx(Badge, { variant: 'outline', children: 'ESPN' }), jsx('small', { children: article.published ? fromNow(article.published) : '' })] }), jsx('h3', { children: article.headline }), article.description ? jsx('p', { children: article.description }) : null, jsx(Button, { onClick: () => openExternal(article.links?.web?.href), size: 'sm', variant: 'ghost', children: 'Open story ↗' })] })
     ]
@@ -4929,13 +5321,13 @@ function GenericOverview({ league, team, schedule, news, standings }) {
   ] })
 }
 
-function GenericCompact({ league, team, schedule, news, onOpenPicker, onOpenSettings, onRefresh, isFetching }) {
+function GenericCompact({ league, team, schedule, news, onOpenPicker, onOpenSettings, onRefresh, isFetching, onOpenMySports, onOpenPlayerSearch }) {
   const prefs = useSportPreferences()
   const next = (schedule?.events || []).find(event => eventState(event) === 'pre')
   return jsxs('div', { className: cn('nhl-center nhl-pane sport-compact', prefs.dense && 'is-dense'), children: [
     jsx(PluginStyles, {}),
     jsxs('header', { className: 'nhl-pane-header', children: [jsxs('button', { className: 'nhl-brand', onClick: () => host.navigate(ROUTE), type: 'button', children: [jsx(Activity, { className: 'size-4 text-(--ui-accent)' }), jsx('strong', { children: 'SportTracker' })] }), jsx(IconButton, { label: 'SportTracker settings', onClick: onOpenSettings, children: jsx(Settings, { className: 'size-3.5' }) }), jsx(IconButton, { label: 'Refresh sports data', onClick: onRefresh, children: jsx(RefreshCw, { className: cn('size-3.5', isFetching && 'animate-spin') }) })] }),
-    jsx(SportSwitcher, { compact: true }),
+    jsx(SportSwitcher, { compact: true, onOpenMySports, onOpenPlayerSearch }),
     jsx(GenericTeamTabs, { league, onSearch: onOpenPicker }),
     jsxs('button', { className: 'sport-compact-team', onClick: onOpenPicker, type: 'button', children: [jsx(GenericTeamMark, { size: 'lg', team }), jsxs('span', { children: [jsx('small', { children: league.label }), jsx('strong', { children: team.name }), jsx('em', { children: 'Change team' })] })] }),
     jsx(ScrollArea, { className: 'min-h-0 flex-1', children: jsxs('div', { className: 'nhl-pane-body', children: [next ? jsx(GenericGameCard, { event: next, league, teamId: team.id }) : null, jsx(GenericNews, { news: { articles: (news?.articles || []).slice(0, 3) }, team }), jsx(Button, { className: 'w-full', onClick: () => host.navigate(ROUTE), variant: 'outline', children: 'Open SportTracker ↗' })] }) })
@@ -4950,6 +5342,8 @@ function GenericWorkspace({ compact = false }) {
   const [pickerOpen, setPickerOpen] = useState(false)
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [selectedPlayer, setSelectedPlayer] = useState(null)
+  const [mySportsOpen, setMySportsOpen] = useState(false)
+  const [playerSearchOpen, setPlayerSearchOpen] = useState(false)
   const section = prefs.sections[league.id] || 'overview'
   const tradeRange = prefs.tradeRanges[league.id] || '30d'
   const tradesQuery = useGenericTrades(league, team.id, tradeRange, section === 'trades')
@@ -4965,7 +5359,7 @@ function GenericWorkspace({ compact = false }) {
   const scheduleData = scheduleQuery.data ? { ...scheduleQuery.data, events: visibleEvents, games: visibleEvents } : scheduleQuery.data
   const refresh = () => { haptic('tap'); queryClient.invalidateQueries({ queryKey: [ID] }); host.notify({ kind: 'info', message: `Refreshing ${league.label} feeds…` }) }
   const isFetching = [scoreboardQuery, scheduleQuery, newsQuery, standingsQuery, tradesQuery].some(query => query.isFetching)
-  if (compact) return jsxs('div', { className: 'contents', children: [jsx(GenericCompact, { isFetching, league, news: newsQuery.data, onOpenPicker: () => setPickerOpen(true), onOpenSettings: () => setSettingsOpen(true), onRefresh: refresh, schedule: scheduleData, team }), jsx(GenericPicker, { league, onOpenChange: setPickerOpen, open: pickerOpen }), settingsOpen ? jsx(GenericSettingsDialog, { initialLeagueId: league.id, onOpenChange: setSettingsOpen, open: true }) : null] })
+  if (compact) return jsxs('div', { className: 'contents', children: [jsx(GenericCompact, { isFetching, league, news: newsQuery.data, onOpenPicker: () => setPickerOpen(true), onOpenSettings: () => setSettingsOpen(true), onRefresh: refresh, onOpenMySports: () => setMySportsOpen(true), onOpenPlayerSearch: () => setPlayerSearchOpen(true), schedule: scheduleData, team }), jsx(GenericPicker, { league, onOpenChange: setPickerOpen, open: pickerOpen }), settingsOpen ? jsx(GenericSettingsDialog, { initialLeagueId: league.id, onOpenChange: setSettingsOpen, open: true }) : null, jsx(MySportsDialog, { onOpenChange: setMySportsOpen, open: mySportsOpen }), jsx(PlayerSearchDialog, { onOpenChange: setPlayerSearchOpen, open: playerSearchOpen })] })
   let content = null
   if (section === 'trades') content = jsx(GenericTrades, { league, news: newsQuery.data, query: tradesQuery, rangeId: tradeRange, team })
   else if (section === 'overview' && scheduleQuery.isError && scoreboardQuery.isError) content = jsx(DataError, { onRetry: refresh })
@@ -4983,15 +5377,254 @@ function GenericWorkspace({ compact = false }) {
   return jsxs('div', { className: cn('nhl-center nhl-page sport-page', prefs.dense && 'is-dense'), children: [
     jsx(PluginStyles, {}),
     jsxs('header', { className: 'nhl-topbar', children: [jsxs('div', { className: 'nhl-title', children: [jsx('span', { className: 'nhl-brand-icon', children: jsx(Activity, { className: 'size-5' }) }), jsxs('span', { children: [jsx('strong', { children: 'SportTracker' }), jsx('small', { children: `Live ${league.label} intelligence` })] })] }), jsxs('div', { className: 'nhl-top-actions', children: [jsx(Button, { onClick: () => setGenericTeam(league.id, prefs.favoriteTeams[league.id]), size: 'sm', variant: 'ghost', children: 'Favorite' }), jsx(Button, { onClick: () => setPickerOpen(true), size: 'sm', variant: 'outline', children: jsxs('span', { className: 'flex items-center gap-1.5', children: [jsx(Search, { className: 'size-3.5' }), 'Find team'] }) }), jsx(IconButton, { label: 'SportTracker settings', onClick: () => setSettingsOpen(true), children: jsx(Settings, { className: 'size-3.5' }) }), jsx(IconButton, { label: `Refresh ${league.label}`, onClick: refresh, children: jsx(RefreshCw, { className: cn('size-3.5', isFetching && 'animate-spin') }) })] })] }),
-    jsx(SportSwitcher, {}),
+    jsx(SportSwitcher, { onOpenMySports: () => setMySportsOpen(true), onOpenPlayerSearch: () => setPlayerSearchOpen(true) }),
     jsx(GenericTeamTabs, { league, onSearch: () => setPickerOpen(true) }),
     jsx(GenericTicker, { activeTeam: team.id, league, scoreboard: scoreboardQuery.data }),
+    jsx(FollowedScoreboard, { league }),
+    jsx(LeagueLeaders, { league }),
     jsx(GenericHero, { league, schedule: scheduleData, standing, team }),
     jsxs('div', { className: 'nhl-viewbar', children: [jsx(SegmentedControl, { className: 'nhl-segments', onChange: next => setGenericSection(league.id, next), options: sections, value: section }), jsx('span', { className: 'nhl-updated', children: scoreboardQuery.dataUpdatedAt ? `Updated ${fromNow(scoreboardQuery.dataUpdatedAt)}` : `Connecting to ${league.label}…` })] }),
     jsx(ScrollArea, { className: 'min-h-0 flex-1', children: jsx('main', { className: 'nhl-content', children: content }) }),
     jsx(GenericPicker, { league, onOpenChange: setPickerOpen, open: pickerOpen }),
     settingsOpen ? jsx(GenericSettingsDialog, { initialLeagueId: league.id, onOpenChange: setSettingsOpen, open: true }) : null,
-    jsx(PlayerProfileDialog, { onOpenChange: next => { if (!next) setSelectedPlayer(null) }, open: Boolean(selectedPlayer), selection: selectedPlayer })
+    jsx(PlayerProfileDialog, { onOpenChange: next => { if (!next) setSelectedPlayer(null) }, open: Boolean(selectedPlayer), selection: selectedPlayer }),
+    jsx(MySportsDialog, { onOpenChange: setMySportsOpen, open: mySportsOpen }),
+    jsx(PlayerSearchDialog, { onOpenChange: setPlayerSearchOpen, open: playerSearchOpen })
+  ] })
+}
+
+function followedTeamIdsFor(leagueId) {
+  if (leagueId === 'nhl') {
+    const prefs = currentNhlPreferences()
+    return [prefs.defaultTeam, prefs.activeTeam, ...prefs.openTeams, ...prefs.secondaryTeams].filter(Boolean)
+  }
+  const prefs = currentSportPreferences()
+  return [prefs.favoriteTeams[leagueId], prefs.activeTeams[leagueId], ...(prefs.followedTeams[leagueId] || [])].filter(Boolean)
+}
+
+function teamLabelFor(leagueId, id) {
+  if (leagueId === 'nhl') return TEAM_BY_ABBR[id]?.name || id
+  const team = genericTeam(leagueId, id) || GENERIC_TEAMS[leagueId]?.find(t => t.id === String(id))
+  return team?.name || id
+}
+
+function useNotifyWhenLive(leagueId, scoreboardQuery) {
+  const enabled = getNotifyLive(leagueId)
+  const followed = useMemo(() => followedTeamIdsFor(leagueId), [leagueId])
+  const prev = useRef(null)
+  useEffect(() => {
+    if (!enabled) { prev.current = null; return }
+    const events = scoreboardQuery.data?.events || []
+    const live = new Set()
+    for (const event of events) {
+      if (!event?.status?.active) continue
+      for (const competitor of eventCompetitors(event)) {
+        const ids = [competitor.abbrev, competitor.providerTeamId, String(competitor.teamId), String(competitor.team?.id), String(competitor.team?.abbreviation)].filter(Boolean)
+        const match = ids.find(value => followed.includes(value))
+        if (match) live.add(match)
+      }
+    }
+    if (prev.current) {
+      for (const id of live) {
+        if (!prev.current.has(id)) host.notify({ kind: 'info', message: `${teamLabelFor(leagueId, id)} is live now` })
+      }
+    }
+    prev.current = live
+  }, [enabled, scoreboardQuery.dataUpdatedAt])
+}
+
+function MiniScoreCard({ event, league, teamId }) {
+  const own = eventTeam(event, teamId)
+  const opponentData = eventOpponent(event, teamId)
+  const opponent = genericTeam(league.id, opponentData?.providerTeamId || opponentData?.team?.id)
+  const state = eventState(event)
+  const ownScore = Number(own?.score ?? NaN)
+  const oppScore = Number(opponentData?.score ?? NaN)
+  const decided = state === 'post' && !Number.isNaN(ownScore) && !Number.isNaN(oppScore)
+  const ownWin = decided && ownScore > oppScore
+  const oppWin = decided && oppScore > ownScore
+  return jsxs('button', {
+    className: cn('sport-score-card', event?.status?.active && 'is-live'),
+    onClick: () => openExternal(eventLink(event)),
+    type: 'button',
+    children: [
+      jsxs('div', { className: 'sport-score-card-meta', children: [jsx('small', { children: event?.status?.badge || eventStatus(event) }), jsx('small', { children: formatDate(event.date, { month: 'short', day: 'numeric' }) })] }),
+      jsxs('div', { className: cn('sport-score-card-row', decided && (ownWin ? 'is-winner' : oppWin ? 'is-loser' : '')), children: [jsx(GenericTeamMark, { team: opponent }), jsx('strong', { children: opponent ? `${own?.homeAway === 'away' ? '@' : 'vs'} ${opponent.abbr}` : event.name }), jsx('span', { className: 'nhl-score', children: state === 'pre' ? formatDate(event.date, { hour: 'numeric', minute: '2-digit' }) : `${own?.score == null ? '—' : own.score}` })] }),
+      jsxs('div', { className: cn('sport-score-card-row', decided && (oppWin ? 'is-winner' : ownWin ? 'is-loser' : '')), children: [jsx(GenericTeamMark, { team: genericTeam(league.id, teamId) }), jsx('strong', { children: 'Your team' }), jsx('span', { className: 'nhl-score', children: state === 'pre' ? '' : `${opponentData?.score == null ? '—' : opponentData.score}` })] })
+    ]
+  })
+}
+
+function FollowedScoreboard({ league }) {
+  const query = useLeagueScoreboard(league.id)
+  const prefs = league.id === 'nhl' ? useNhlPreferences() : useSportPreferences()
+  const ids = league.id === 'nhl'
+    ? [prefs.defaultTeam, ...prefs.openTeams, ...prefs.secondaryTeams].filter(Boolean)
+    : [prefs.favoriteTeams[league.id], ...(prefs.followedTeams[league.id] || [])].filter(Boolean)
+  useNotifyWhenLive(league.id, query)
+  const games = (query.data?.events || []).filter(event => eventCompetitors(event).some(competitor => {
+    const value = competitor.providerTeamId || String(competitor.teamId) || String(competitor.team?.id) || competitor.abbrev
+    return ids.includes(value) || ids.includes(String(value))
+  }))
+  const sorted = [...games].sort((a, b) => (a.status?.active ? -1 : 1) - (b.status?.active ? -1 : 1))
+  if (query.isLoading) return jsx(LoadingBlock, { className: 'h-16' })
+  if (!sorted.length) return null
+  return jsxs('section', {
+    className: 'followed-strip',
+    children: [
+      jsxs('div', { className: 'followed-strip-head', children: [
+        jsx('h4', { children: `Your ${league.label} scoreboard` }),
+        jsxs('label', { className: 'followed-notify', title: 'Notify me when a followed team goes live', children: [
+          jsx(Switch, { checked: getNotifyLive(league.id), onCheckedChange: checked => setNotifyLive(league.id, checked) }),
+          jsx('span', { children: 'Notify when live' })
+        ] }),
+        jsx('small', { children: query.isFetching ? 'Refreshing…' : `Updated ${fromNow(query.dataUpdatedAt)}` })
+      ] }),
+      jsx('div', { className: 'followed-strip-grid', children: sorted.slice(0, 8).map(event => jsx(MiniScoreCard, { event, league, teamId: (league.id === 'nhl' ? prefs.defaultTeam : prefs.favoriteTeams[league.id]) }, event.id)) })
+    ]
+  })
+}
+
+function MySportsCard({ league, teamId, scoreboard }) {
+  const team = league.id === 'nhl' ? { name: TEAM_BY_ABBR[teamId]?.name, abbr: teamId, logo: teamLogo(teamId) } : genericTeam(league.id, teamId)
+  if (!team) return null
+  const game = (scoreboard?.events || []).find(event => eventCompetitors(event).some(competitor => {
+    const value = competitor.providerTeamId || String(competitor.teamId) || String(competitor.team?.id) || competitor.abbrev
+    return String(value) === String(teamId)
+  }))
+  const live = game?.status?.active
+  const state = game ? eventState(game) : 'none'
+  const opponentData = game ? eventOpponent(game, teamId) : null
+  const opponent = game ? genericTeam(league.id, opponentData?.providerTeamId || opponentData?.team?.id) || TEAM_BY_ABBR[opponentData?.abbrev] : null
+  return jsxs('button', {
+    className: cn('my-sports-card', live && 'is-live'),
+    onClick: () => { if (league.id === 'nhl') setPrefs({ activeTeam: teamId }); else setGenericTeam(league.id, String(teamId)); haptic('tap'); host.navigate(ROUTE) },
+    type: 'button',
+    children: [
+      jsxs('div', { className: 'my-sports-card-head', children: [league.id === 'nhl' ? jsx(TeamMark, { abbr: teamId, size: 'sm' }) : jsx(GenericTeamMark, { team, size: 'sm' }), jsxs('span', { children: [jsx('strong', { children: team.name }), jsx('span', { className: 'my-sports-league', children: [jsx('span', { children: league.emoji }), league.label] })] })] }),
+      jsx('div', { className: 'my-sports-card-row', children: live
+        ? [jsx('span', { children: `${eventTeam(game, teamId)?.homeAway === 'away' ? '@' : 'vs'} ${opponent?.abbr || 'TBD'}` }), jsx('b', { children: `${eventTeam(game, teamId)?.score ?? '—'}–${opponentData?.score ?? '—'}` })]
+        : state === 'pre'
+          ? [jsx('span', { children: 'Next game' }), jsx('b', { children: formatDate(game.date, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }) })]
+          : [jsx('span', { children: 'No game right now' }), jsx('b', { children: '—' })] })
+    ]
+  })
+}
+
+function MySportsDialog({ open, onOpenChange }) {
+  const scoreboardQueries = PREFERENCE_LEAGUE_IDS.map(id => useLeagueScoreboard(id))
+  const nhlPrefs = useNhlPreferences()
+  const sportPrefs = useSportPreferences()
+  const cards = []
+  cards.push({ league: LEAGUE_ADAPTERS.nhl, teamId: nhlPrefs.defaultTeam })
+  for (const leagueId of ['nfl', 'nba', 'mlb', 'mls']) {
+    const league = GENERIC_LEAGUES[leagueId]
+    const teamId = sportPrefs.favoriteTeams[leagueId]
+    if (teamId) cards.push({ league, teamId })
+  }
+  return jsx(Dialog, {
+    open, onOpenChange,
+    children: jsx(DialogContent, {
+      className: 'max-w-3xl p-0',
+      children: jsxs('div', {
+        className: 'sport-settings',
+        children: [
+          jsx(DialogHeader, { className: 'p-5 pb-2', children: jsxs('div', { children: [jsx(DialogTitle, { children: 'My Sports' }), jsx(DialogDescription, { children: 'Every team you follow across leagues, with live scores and next games.' })] }) }),
+          jsx(ScrollArea, { className: 'max-h-[640px]', children: cards.length
+            ? jsx('div', { className: 'my-sports-grid', children: cards.map((card, index) => jsx(MySportsCard, { key: `${card.league.id}-${card.teamId}-${index}`, league: card.league, scoreboard: scoreboardQueries[index]?.data, teamId: card.teamId })) })
+            : jsx('div', { className: 'my-sports-empty', children: [jsx(Users, { className: 'size-6 text-(--ui-text-quaternary)' }), jsx('strong', { children: 'No followed teams yet' }), jsx('span', { children: 'Open a league and set a favorite team to populate My Sports.' })] }) }),
+          jsx(DialogFooter, { children: jsx(Button, { onClick: () => onOpenChange(false), variant: 'outline', children: 'Done' }) })
+        ]
+      })
+    })
+  })
+}
+
+function usePlayerSearch(query) {
+  const nhlPrefs = useNhlPreferences()
+  const sportPrefs = useSportPreferences()
+  const teams = []
+  teams.push({ leagueId: 'nhl', teamId: nhlPrefs.defaultTeam })
+  for (const leagueId of ['nfl', 'nba', 'mlb', 'mls']) {
+    const teamId = sportPrefs.favoriteTeams[leagueId] || sportPrefs.activeTeams[leagueId]
+    if (teamId) teams.push({ leagueId, teamId })
+  }
+  const rosters = teams.map(({ leagueId, teamId }) => {
+    const league = leagueId === 'nhl' ? NHL_ESPN_LEAGUE : GENERIC_LEAGUES[leagueId]
+    return useGenericRoster(league, String(teamId))
+  })
+  const term = query.trim().toLowerCase()
+  return useQuery({
+    queryKey: [ID, 'player-search', term, ...teams.map(t => `${t.leagueId}:${t.teamId}`)],
+    enabled: term.length >= 2 && rosters.every(roster => !roster.isLoading),
+    queryFn: async () => {
+      const results = []
+      const seen = new Set()
+      teams.forEach(({ leagueId, teamId }, index) => {
+        const league = leagueId === 'nhl' ? NHL_ESPN_LEAGUE : GENERIC_LEAGUES[leagueId]
+        const athletes = flattenAthletes(rosters[index].data)
+        for (const athlete of athletes) {
+          const name = athlete.displayName || athlete.fullName || ''
+          if (!name.toLowerCase().includes(term)) continue
+          const athleteId = String(athlete.id || '').match(/\d+/)?.[0] || String(athlete.uid || '').match(/~a:(\d+)/)?.[1] || ''
+          if (!athleteId) continue
+          const key = `${leagueId}:${athleteId}`
+          if (seen.has(key)) continue
+          seen.add(key)
+          results.push({ id: athleteId, name, leagueId, league, position: athlete.position?.abbreviation || athlete.position?.displayName || '', team: athlete.team?.displayName || athlete.team?.abbreviation || (leagueId === 'nhl' ? TEAM_BY_ABBR[teamId]?.name : '') })
+        }
+      })
+      return results.slice(0, 30)
+    },
+    staleTime: 5 * 60 * 1000,
+    retry: 1
+  })
+}
+
+function PlayerSearchDialog({ open, onOpenChange }) {
+  const [query, setQuery] = useState('')
+  const search = usePlayerSearch(query)
+  const [selected, setSelected] = useState(null)
+  return jsxs(Dialog, {
+    open, onOpenChange,
+    children: jsx(DialogContent, {
+      className: 'max-w-xl',
+      children: [
+        jsxs(DialogHeader, { children: [jsx(DialogTitle, { children: 'Search players' }), jsx(DialogDescription, { children: 'Search the rosters of the teams you follow across NHL, NFL, NBA, MLB, and MLS, then open a player’s SportTracker profile.' })] }),
+        jsxs('div', { className: 'nhl-source-form', children: [
+          jsxs('label', { children: [jsx('span', { children: 'Player name' }), jsx(Input, { autoFocus: true, className: 'player-search-input', onChange: event => { setQuery(event.target.value); setSelected(null) }, onKeyDown: event => { if (event.key === 'Enter' && search.data?.length) setSelected(search.data[0]) }, placeholder: 'e.g. McDavid, Mahomes, LeBron', value: query })] }),
+          search.isFetching ? jsx('p', { 'aria-live': 'polite', className: 'nhl-muted', children: 'Searching…' }) : null,
+          search.data?.length ? jsx('div', { className: 'player-search-results', children: search.data.map(player => jsxs('button', {
+            className: 'player-search-row',
+            onClick: () => setSelected(player),
+            type: 'button',
+            children: [jsx('span', { children: [jsx('strong', { children: player.name }), jsx('small', { children: `${player.team ? `${player.team} · ` : ''}${player.position || ''}` })] }), jsx('span', { className: 'my-sports-league', children: [jsx('span', { children: GENERIC_LEAGUES[player.leagueId]?.emoji || '🏒' }), GENERIC_LEAGUES[player.leagueId]?.label || 'NHL'] })]
+          }, player.id)) }) : query.trim().length >= 2 && !search.isFetching ? jsx(EmptyMessage, { icon: Users, title: 'No players found', detail: 'Try a different spelling or check the player is active in a supported league.' }) : null
+        ] }),
+        selected ? jsx(PlayerProfileDialog, { onOpenChange: next => { if (!next) setSelected(null) }, open: Boolean(selected), selection: { kind: selected.leagueId === 'nhl' ? 'nhl' : 'espn', id: selected.id, league: selected.leagueId === 'nhl' ? NHL_ESPN_LEAGUE : selected.league, player: {} } }) : null,
+        jsx(DialogFooter, { children: jsx(Button, { onClick: () => onOpenChange(false), variant: 'outline', children: 'Close' }) })
+      ]
+    })
+  })
+}
+
+function LeagueLeaders({ league }) {
+  const query = useQuery({
+    queryKey: [ID, league.id, 'leaders'],
+    queryFn: async () => {
+      const data = await fetchEspn(`https://site.api.espn.com/apis/site/v2/sports/${league.sport}/${league.league}/statistics/leaders`)
+      const category = (data.children?.categories || []).find(item => /points|goals|passing/i.test(item.name)) || data.children?.categories?.[0]
+      const entries = (category?.standings?.entries || []).slice(0, 5)
+      return entries.map(entry => ({ id: entry.id || entry.athlete?.id, name: entry.athlete?.displayName || entry.athlete?.name || 'Unknown', team: entry.athlete?.team?.abbreviation || '', value: entry.stats?.[0]?.value ?? entry.displayValue ?? '' }))
+    },
+    staleTime: 30 * 60 * 1000,
+    retry: 1
+  })
+  if (query.isLoading) return jsx(LoadingBlock, { className: 'h-20' })
+  if (query.isError || !query.data?.length) return null
+  return jsxs('section', { className: 'nhl-card', children: [
+    jsx(SectionHeader, { icon: BarChart3, title: `${league.label} leaders` }),
+    jsx('div', { className: 'leaderboard-list', children: query.data.map((entry, index) => jsxs('div', { className: 'leaderboard-row', children: [jsx('span', { className: 'leaderboard-rank', children: String(index + 1) }), jsxs('span', { children: [jsx('strong', { children: entry.name }), entry.team ? jsx('small', { children: ` · ${entry.team}` }) : null] }), jsx('span', { className: 'leaderboard-stat', children: String(entry.value) })] }, entry.id || index)) })
   ] })
 }
 
@@ -5017,7 +5650,7 @@ function SportStatusChip() {
 }
 
 function PluginStyles() {
-  return jsx('style', { children: CSS })
+  return jsxs('style', { children: [CSS, CSS_EXTRA] })
 }
 
 export default {
