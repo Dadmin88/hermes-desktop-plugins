@@ -180,7 +180,7 @@ function PlacementControls({ placement, setPlacement }) {
   return jsxs('div', {
     role: 'group',
     'aria-label': 'Goal Progress placement',
-    style: { alignItems: 'center', display: 'inline-flex', flexShrink: 0, gap: '4px', paddingRight: '8px' },
+    style: { display: 'inline-flex', flexShrink: 0, gap: '4px' },
     children: [
       placementButton('Pane', 'pane', placement, setPlacement),
       placementButton('Left', 'status-left', placement, setPlacement),
@@ -189,13 +189,83 @@ function PlacementControls({ placement, setPlacement }) {
   })
 }
 
+function GoalProgressDetails({ goal }) {
+  if (!goal) {
+    return jsx('div', { style: { color: 'var(--ui-text-tertiary)', fontSize: '11px' }, children: 'No standing goal in the focused chat.' })
+  }
+
+  const color = progressColor(goal.status)
+  const subgoalText = goal.subgoals > 0 ? ` · ${goal.subgoals} subgoal${goal.subgoals === 1 ? '' : 's'}` : ''
+
+  const bar = jsx('span', {
+    style: {
+      background: 'var(--ui-stroke-secondary)',
+      borderRadius: '999px',
+      height: '4px',
+      overflow: 'hidden',
+      flex: 1
+    },
+    children: jsx('span', {
+      style: {
+        background: color,
+        borderRadius: 'inherit',
+        display: 'block',
+        height: '100%',
+        transition: 'width 220ms ease',
+        width: `${goal.percent}%`
+      }
+    })
+  })
+
+  return jsxs('div', { style: { display: 'flex', flexDirection: 'column', gap: '6px' }, children: [
+    jsx('div', { style: { fontSize: '11px', fontWeight: 600 }, children: goal.title }),
+    jsxs('div', { style: { display: 'flex', gap: '8px', alignItems: 'center', fontSize: '10px' }, children: [
+      jsx('span', { style: { color }, children: statusLabel(goal.status) }),
+      jsxs('span', { children: [`${goal.used}/${goal.total} turns`, subgoalText] }),
+    ] }),
+    jsxs('div', { style: { display: 'flex', gap: '8px', alignItems: 'center', fontSize: '10px', color: 'var(--ui-text-tertiary)' }, children: [
+      bar,
+      jsxs('span', { style: { fontVariantNumeric: 'tabular-nums', whiteSpace: 'nowrap' }, children: [goal.percent, '%'] }),
+    ] }),
+    jsx('div', { style: { fontSize: '9px', color: 'var(--ui-text-quaternary)' }, children: 'Approximate progress uses the goal turn budget; completion may happen earlier.' })
+  ] })
+}
+
 function GoalProgressPane({ setPlacement }) {
   const placement = useValue($placement)
+  const sessionAtom = host.state.focusedSessionId || host.state.activeSessionId
+  const sessionId = useValue(sessionAtom)
+  const busy = useValue(host.state.busy)
+  const query = useQuery({
+    queryKey: [QUERY_ROOT, sessionId],
+    queryFn: () => fetchGoal(sessionId),
+    enabled: Boolean(sessionId),
+    refetchInterval: busy ? 3_000 : POLL_MS,
+    staleTime: 1_000,
+    retry: false
+  })
+
+  useEffect(() => {
+    if (sessionId) void query.refetch()
+  }, [sessionId])
+
+  const goal = query.data
+
   return jsxs('div', {
-    style: { alignItems: 'center', display: 'flex', height: '100%', minWidth: 0, width: '100%' },
+    style: {
+      alignItems: 'center',
+      display: 'flex',
+      flexDirection: 'column',
+      gap: '10px',
+      height: '100%',
+      justifyContent: 'center',
+      minWidth: 0,
+      padding: '10px',
+      width: '100%'
+    },
     children: [
-      jsx(GoalProgressChip, {}),
-      jsx(PlacementControls, { placement, setPlacement })
+      jsx(GoalProgressDetails, { goal }),
+      jsx('div', { style: { display: 'flex', justifyContent: 'center' }, children: jsx(PlacementControls, { placement, setPlacement }) })
     ]
   })
 }
@@ -203,6 +273,24 @@ function GoalProgressPane({ setPlacement }) {
 function GoalProgressStatus({ setPlacement }) {
   const placement = useValue($placement)
   const [open, setOpen] = useState(false)
+  const sessionAtom = host.state.focusedSessionId || host.state.activeSessionId
+  const sessionId = useValue(sessionAtom)
+  const busy = useValue(host.state.busy)
+  const query = useQuery({
+    queryKey: [QUERY_ROOT, sessionId],
+    queryFn: () => fetchGoal(sessionId),
+    enabled: Boolean(sessionId),
+    refetchInterval: busy ? 3_000 : POLL_MS,
+    staleTime: 1_000,
+    retry: false
+  })
+
+  useEffect(() => {
+    if (sessionId) void query.refetch()
+  }, [sessionId])
+
+  const goal = query.data
+
   return jsxs(Fragment, {
     children: [
       jsx(GoalProgressChip, { onActivate: () => setOpen(true) }),
@@ -212,8 +300,9 @@ function GoalProgressStatus({ setPlacement }) {
         children: jsx(DialogContent, {
           children: jsxs(Fragment, {
             children: [
-              jsx(DialogHeader, { children: jsx(DialogTitle, { children: 'Goal Progress placement' }) }),
-              jsx(PlacementControls, { placement, setPlacement })
+              jsx(DialogHeader, { children: jsx(DialogTitle, { children: 'Goal Progress' }) }),
+              jsx(GoalProgressDetails, { goal }),
+              jsx('div', { style: { display: 'flex', justifyContent: 'center', marginTop: '10px' }, children: jsx(PlacementControls, { placement, setPlacement }) })
             ]
           })
         })
@@ -256,7 +345,7 @@ const plugin = {
             placement: 'bottom',
             dock: { pane: 'workspace', pos: 'bottom' },
             width: '220px',
-            height: '72px'
+            height: '128px'
           },
           render: () => jsx(GoalProgressPane, { setPlacement })
         })

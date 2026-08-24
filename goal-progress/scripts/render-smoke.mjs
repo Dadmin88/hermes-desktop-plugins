@@ -134,12 +134,13 @@ plugin.register(ctx)
 assert.equal(contributions.length, 1)
 assert.equal(contributions[0].area, 'panes')
 assert.deepEqual(contributions[0].data.dock, { pane: 'workspace', pos: 'bottom' })
-assert.equal(contributions[0].data.height, '72px')
+assert.equal(contributions[0].data.height, '128px')
 
 const paneTree = contributions[0].render()
 assert.equal(paneTree.type, 'div')
 const controls = paneTree.props.children[1]
-const leftButton = controls.props.children.find(node => node.props.children === 'Left')
+const group = controls.props && controls.props.children
+const leftButton = (group && group.props && group.props.children || []).find(node => node.props.children === 'Left')
 leftButton.props.onClick()
 assert.equal(storage.get('placement'), 'status-left')
 assert.equal(contributions.length, 1)
