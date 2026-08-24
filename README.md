@@ -4,6 +4,12 @@ Standalone plugins for Hermes Desktop.
 
 ## Plugins
 
+### Goal Progress
+
+`goal-progress/`
+
+A compact, draggable progress pane and status-bar widget for the focused chat's standing Hermes goal.
+
 ### Plugin Diagnostics
 
 `plugin-diagnostics/`
@@ -35,6 +41,15 @@ Reload or restart Hermes Desktop after installing or updating a plugin.
 ## Repository structure
 
 ```text
+goal-progress/
+├── manifest.json
+├── package.json
+├── plugin.js
+├── README.md
+└── scripts/
+    ├── render-smoke.mjs
+    └── validate.mjs
+
 plugin-diagnostics/
 └── plugin.js
 

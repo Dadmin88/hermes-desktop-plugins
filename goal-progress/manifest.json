@@ -1,0 +1,6 @@
+{
+  "hermesDesktop": {
+    "type": "runtime-plugin",
+    "buildRequired": false
+  }
+}
