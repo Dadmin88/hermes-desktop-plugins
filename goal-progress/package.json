@@ -1,0 +1,9 @@
+{
+  "name": "hermes-goal-progress",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "check": "node --check plugin.js && node scripts/validate.mjs && node scripts/render-smoke.mjs"
+  }
+}
