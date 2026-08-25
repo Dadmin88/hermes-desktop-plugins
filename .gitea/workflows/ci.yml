@@ -1,0 +1,39 @@
+name: CI (Gitea)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desktop-plugins-gitea-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  validate:
+    name: Validate desktop plugins
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+
+      - name: Set up Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 26
+
+      - name: Check patch whitespace
+        run: git diff --check
+
+      - name: Check standalone plugin syntax
+        run: |
+          node --check plugin-diagnostics/plugin.js
+          node --check sport-tracker/plugin.js
+
+      - name: Validate Goal Progress plugin
+        run: npm --prefix goal-progress run check
